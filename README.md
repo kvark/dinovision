@@ -148,12 +148,35 @@ externally synchronized, which `&mut CommandEncoder` guarantees. A one-line
 (verified); the branch `command-encoder-send` carries it. The worker does
 not need it, so it is not pulled in here.
 
-What threading does not fix: both threads submit to the same Vulkan queue,
-and a long compute submission can still delay the render submission behind
-it. Threading decouples CPU orchestration, not GPU occupancy. If that shows
-up as dropped frames on device, the fix is splitting the plan across frames,
-which needs meganeura to grow partial execution — `step()` currently submits
-every dispatch in one go.
+What threading does not fix, now measured on a Quest 3S at 224²: both
+threads submit to the same Vulkan queue, and a 135 ms compute submission
+delays every frame queued behind it.
+
+| inference interval | render | inference |
+|---:|---:|---:|
+| off | **90 Hz** | — |
+| 500 ms | 67 Hz | 2.0 Hz |
+| 250 ms | 27 Hz | 3.7 Hz |
+| 0 (unthrottled) | **15 Hz** | 7.6 Hz |
+
+The renderer alone hits the 90 Hz display cap — a full-screen triangle over
+a 3 KB buffer costs nothing. Unthrottled inference drags it to 15 Hz, and
+render rate then sits at exactly twice the inference rate, which is what
+lockstep looks like. Threading decouples CPU orchestration, not GPU
+occupancy.
+
+Render rate tracks `(1 - duty cycle) × 90 Hz` fairly closely, so the
+interval knob does not avoid the stall — it only chooses how often to pay
+it. The default is 500 ms because comfort wins in VR and the view is nearly
+static, but a 135 ms hitch twice a second is still a hitch.
+
+The real fix is splitting the plan across submissions so the renderer can
+interleave: 12 submissions of ~11 ms would leave room for a frame between
+each. That needs partial execution in meganeura, since `step()` submits
+every dispatch in one go — and it needs care rather than speed, because
+blade places its global barriers at *pass* boundaries, so visibility from
+one submission to the next has to be established rather than assumed.
+Getting that wrong corrupts inference silently.
 
 ### Features to pixels
 

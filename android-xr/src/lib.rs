@@ -55,11 +55,26 @@ const WEIGHTS_PATH: &str = "/data/local/tmp/dinovision/model.safetensors";
 /// measured.
 const INTERVAL_PATH: &str = "/data/local/tmp/dinovision/inference_interval_ms";
 
+/// Measured on a Quest 3S at 224², where the encoder takes ~135 ms:
+///
+/// | interval | render | inference |
+/// |---------:|-------:|----------:|
+/// |      off |  90 Hz |         — |
+/// |   500 ms |  67 Hz |    2.0 Hz |
+/// |   250 ms |  27 Hz |    3.7 Hz |
+/// |        0 |  15 Hz |    7.6 Hz |
+///
+/// Render rate tracks `(1 - duty cycle) × 90 Hz` fairly closely, which is
+/// the whole story: throttling does not avoid the stall, it just chooses
+/// how often to pay it. 500 ms keeps rendering comfortable, and the view
+/// is nearly static anyway.
+const DEFAULT_INTERVAL_MS: u64 = 500;
+
 fn read_interval() -> Duration {
     let ms = std::fs::read_to_string(INTERVAL_PATH)
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(0);
+        .unwrap_or(DEFAULT_INTERVAL_MS);
     info!("inference interval: {ms} ms");
     Duration::from_millis(ms)
 }
