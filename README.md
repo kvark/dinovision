@@ -6,11 +6,13 @@ network. The camera image is encoded to DINOv3 patch features and those
 features are turned back into something viewable, so the wearer sees the
 world through a DINO roundtrip.
 
-Status: **the encoder runs on a Quest 3S at 85 ms per frame (11.8 Hz at
-224²).** The full app — XR loop, async inference, PCA colouring — runs end
-to end on desktop. It has not yet been seen in the headset, and the
-passthrough camera is not wired up, so frames currently come from a
-synthetic scene.
+Status: **runs in the headset on real DINOv3 weights.** The XR app reaches
+`FOCUSED` on a Quest 3S, renders feature colours to both eyes, and fits its
+colour basis on device from live features. The encoder takes ~140 ms in a
+live VR session.
+
+Not done: the passthrough camera. Frames come from a synthetic scene, so
+this is not yet "seeing the world through DINO".
 
 ## Layout
 
@@ -51,9 +53,30 @@ Desktop benchmark:
 cargo run --release --example bench -- 20
 ```
 
-Numerics check (needs `torch`/`transformers`, and DINOv3 is license-gated —
-accept it on the model page and `huggingface-cli login`, or pass an ungated
-mirror via `--model`):
+Weights. `facebook/dinov3-vits16-pretrain-lvd1689m` is licence-gated;
+`Tooony133/dinov3-vits16-pretrain-lvd1689m` is an ungated mirror, identical
+in size to the byte with the same parameter names and shapes:
+
+```sh
+curl -L -o model.safetensors \
+  https://huggingface.co/Tooony133/dinov3-vits16-pretrain-lvd1689m/resolve/main/model.safetensors
+```
+
+Semantic check — that the features actually separate content:
+
+```sh
+DINOVISION_WEIGHTS=model.safetensors cargo test --release --test semantics -- --nocapture
+```
+
+On a scene of four flat regions, every same-material patch pair must score
+closer than every different-material pair (measured: worst within 0.984,
+best across 0.959). This catches more than a numerical diff would: a
+transposed projection, a mis-paired RoPE half, or a patch flattening in the
+wrong channel order all leave magnitudes healthy while collapsing that
+margin — and it needs no torch on the machine.
+
+A strict numerical comparison against HuggingFace is also available, if you
+have `torch`/`transformers`:
 
 ```sh
 python tools/dump_reference.py --out ref/
@@ -130,7 +153,7 @@ mismatch rather than anything about versions. **Bump both together.**
 
 The renderer runs free at the headset's refresh rate, always drawing the
 most recent completed grid; inference runs on a worker thread and lands
-whenever it lands. Locking the display to an 85 ms encoder would be
+whenever it lands. Locking the display to a 140 ms encoder would be
 unusable.
 
 `blade_graphics::Context` is `Send + Sync`, so an `Arc<Context>` can be
@@ -170,13 +193,19 @@ interval knob does not avoid the stall — it only chooses how often to pay
 it. The default is 500 ms because comfort wins in VR and the view is nearly
 static, but a 135 ms hitch twice a second is still a hitch.
 
-The real fix is splitting the plan across submissions so the renderer can
-interleave: 12 submissions of ~11 ms would leave room for a frame between
-each. That needs partial execution in meganeura, since `step()` submits
-every dispatch in one go — and it needs care rather than speed, because
-blade places its global barriers at *pass* boundaries, so visibility from
-one submission to the next has to be established rather than assumed.
-Getting that wrong corrupts inference silently.
+The fix is now in meganeura: `Session::set_submission_chunks` spreads the
+plan over several submissions so the renderer can interleave. The app
+defaults to 12, roughly one per transformer layer.
+
+That boundary needs no extra synchronization, which is the whole risk of
+the change and worth stating explicitly: blade closes every command buffer
+with a conservative global memory barrier, opens each new one assuming an
+unknown prior producer, and a Vulkan pipeline barrier's scopes cover
+commands submitted to the same queue *before and after* it — not merely
+those in one command buffer. `meganeura/tests/submission_chunks.rs` checks
+a deep dependent chain over several steps and requires chunked output to
+match the single-submission result **exactly**, at 2, 3, 5, and 16 chunks.
+It costs about 6% when nothing else shares the queue.
 
 ### Features to pixels
 
@@ -265,18 +294,30 @@ number from a kernel the Quest could never reach.
 
 ### Measured on the Quest 3S
 
-Adreno 740, Horizon OS v205, best of 3 warm:
+Adreno 740, Horizon OS v205, `No cooperative matrix extension support`
+(`f32_tile=0, f16_tile=0`), as expected.
 
 | Workload | Best | Effective |
 |---|---|---|
-| `matmul 201×384×384` | 0.63 ms | 94 GFLOP/s |
-| `matmul 201×384×1536` | 1.94 ms | 122 GFLOP/s |
-| `matmul 201×1536×384` | 1.98 ms | 120 GFLOP/s |
-| **DINOv3 @224 (14×14)** | **85.0 ms** | 110 GFLOP/s |
-| **DINOv3 @256 (16×16)** | **130.0 ms** | 96 GFLOP/s |
+| `matmul 201×384×384` | 0.86 ms | 69 GFLOP/s |
+| `matmul 201×384×1536` | 2.78 ms | 85 GFLOP/s |
+| `matmul 201×1536×384` | 2.78 ms | 85 GFLOP/s |
+| **DINOv3 @224 (14×14)** | **140.6 ms** | 67 GFLOP/s |
+| DINOv3 @256 (16×16) | 224.9 ms | 56 GFLOP/s |
+| DINOv3 @224, f16 weights | 137.7 ms | 68 GFLOP/s |
+| DINOv3 @224, 12 submissions | 148.6 ms | 63 GFLOP/s |
 
-`No cooperative matrix extension support` — `f32_tile=0, f16_tile=0`, as
-expected. About **9× slower than the RTX 3050**, i.e. ~11.8 Hz at 224².
+**These supersede an earlier set that read 85 ms at 224².** That run was
+taken while the headset was *asleep*, so the compositor and VR shell were
+not using the GPU. In a live session the same work takes ~140 ms. Thermals
+were ruled out — `Thermal Status: 0`, SoC at 35 °C. Roughly 15× the RTX
+3050, or ~7 Hz.
+
+**f16 weight storage buys almost nothing here: 2%.** meganeura's generated
+matmul reads `array<f16>` and converts to f32, so it saves bandwidth, and
+bandwidth is not the constraint — 86 MB of weights per frame at ~50 GB/s is
+about 2 ms of a 140 ms frame. Real gains need f16 *arithmetic*, which
+Adreno runs at double rate but which the scalar matmul path does not do.
 
 Session build is **0.3 s on device with the cache off**, so the plan cache
 is not needed for startup after all. Graph optimization and WGSL→SPIR-V for
@@ -321,22 +362,32 @@ that only the examples ever needed. `[patch.crates-io]` in the root
 ## Toolchain
 
 `.cargo/config.toml` hard-codes the NDK paths for
-`aarch64-linux-android`. Installed here is NDK **23.2.8568313**, which is
-fine for compute; the passthrough-camera phase needs **r26+** for the
-Camera2 NDK headers at API 34.
+`aarch64-linux-android`, currently NDK **23.2.8568313**, which is fine for
+compute. NDK **27.0.12077973** and the API-34 platform are installed for the
+camera work: r23 caps at API 31 and lacks `ACameraManager_getTagFromName`,
+which is how Meta's vendor tags get resolved.
 
 ## Roadmap
 
-1. ~~Unblock the Android build~~ · ~~build the encoder graph~~ · ~~bench APK~~
-2. ~~PCA colouring~~ · ~~XR loop with async inference~~ — skeleton runs
-   end to end on desktop; untested on device
-3. ~~Measure on device~~ — 85 ms at 224² on a Quest 3S (11.8 Hz)
-4. Verify numerics against the reference
-5. Passthrough camera (Quest 3/3S, Horizon OS v74+, 1280×960 YUV420 at
-   60 Hz, `horizonos.permission.HEADSET_CAMERA`). Drops in as a
-   `source::FrameSource`; for a POC the runtime permission prompt can be
-   skipped with
-   `adb shell pm grant <pkg> horizonos.permission.HEADSET_CAMERA`.
-6. Faster matmul on Adreno: f16 weights and compute first, then tiling for
-   a 64-lane wave. Currently ~6% of peak, and matmul is 91% of the frame.
-7. A trained conv decoder for a true RGB roundtrip, replacing PCA colour
+1. ~~Unblock the Android build~~ · ~~encoder graph~~ · ~~bench~~
+2. ~~PCA colouring~~ · ~~XR loop with async inference~~
+3. ~~Measure on device~~ — ~140 ms at 224² in a live VR session
+4. ~~Real weights, semantically verified~~
+5. ~~Chunked submission~~ so the renderer can interleave
+6. **Passthrough camera** — the last thing between this and the actual idea.
+   Quest 3/3S, Horizon OS v74+, 1280×960 YUV420 at 60 Hz,
+   `horizonos.permission.HEADSET_CAMERA` (grantable via `adb shell pm grant`
+   for a POC). Drops in as a `source::FrameSource`. NDK **r27** and the
+   API-34 platform are installed for it: r23 caps at API 31 and lacks
+   `ACameraManager_getTagFromName`, which is how Meta's vendor tags
+   (`camera_source`, `camera_position`) are found. Also needs YUV→RGB and a
+   downscale to 224², best done as a compute pass on the shared context to
+   avoid a CPU roundtrip.
+7. **f16 arithmetic** in the scalar matmul. Storage alone gave 2%; the
+   encoder is ALU-bound at ~5% of the Adreno's fp32 peak, and Adreno runs
+   fp16 at double rate. Secondary: `matmul.wgsl` uses a [16,16] workgroup
+   with 4×4 register tiles and shared-memory padding (stride 33/65) tuned
+   for NVIDIA's 32-lane wave; Adreno is 64-lane.
+8. A trained conv decoder for a true RGB roundtrip, replacing PCA colour.
+9. Fused RoPE — worth a few ms on device, more on desktop, and a reasonable
+   meganeura addition (table-driven RoPE also covers YaRN and NTK schemes).
