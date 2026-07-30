@@ -6,8 +6,11 @@ network. The camera image is encoded to DINOv3 patch features and those
 features are turned back into something viewable, so the wearer sees the
 world through a DINO roundtrip.
 
-Status: **encoder runs end to end on desktop; on-device measurement pending
-a connected headset.** Nothing is displayed yet.
+Status: **the encoder runs on a Quest 3S at 85 ms per frame (11.8 Hz at
+224²).** The full app — XR loop, async inference, PCA colouring — runs end
+to end on desktop. It has not yet been seen in the headset, and the
+passthrough camera is not wired up, so frames currently come from a
+synthetic scene.
 
 ## Layout
 
@@ -58,12 +61,25 @@ cargo run --release --example verify -- ref/
 ```
 
 On device. Needs `cargo-apk`, the `aarch64-linux-android` target, and
-`ANDROID_HOME` / `ANDROID_NDK_HOME` set. The headless benchmark:
+`ANDROID_HOME` / `ANDROID_NDK_HOME` set.
+
+**Benchmarking: skip the APK.** Vulkan compute works from a plain adb shell
+binary — no activity, no window, no compositor, and the headset does not
+even need to be awake. This is much faster to iterate on than an APK, and it
+measures compute without the window system anywhere near it:
 
 ```sh
-cargo apk run --manifest-path android/Cargo.toml --release --no-logcat
-adb logcat -v time | grep -E "dinovision|RustStdoutStderr"
+cargo build --release --target aarch64-linux-android --example bench
+adb shell mkdir -p /data/local/tmp/dinovision
+adb push target/aarch64-linux-android/release/examples/bench /data/local/tmp/dinovision/
+adb shell "cd /data/local/tmp/dinovision && chmod 755 bench && RUST_LOG=info ./bench 5"
 ```
+
+(On Git Bash, prefix with `MSYS_NO_PATHCONV=1` or `/data/...` gets rewritten
+to `C:/data/...`.)
+
+The `android/` benchmark APK exists but is the wrong shape for Horizon OS —
+see the note below.
 
 The XR application:
 
@@ -78,6 +94,22 @@ adb logcat -v time | grep -E "dinovision|RustStdoutStderr"
 
 It falls back to synthetic weights if the checkpoint is absent, and logs
 render and inference rates separately every five seconds.
+
+**The headset must be awake and worn.** With `mWakefulness=Asleep` the
+OpenXR session never reaches `READY`, and `adb shell am start` silently
+queues behind the shell: `Launch is blocked because: a Reprojected OS dialog
+is currently showing`.
+
+Two Horizon OS behaviours worth knowing, both learned the hard way:
+
+* A plain 2D activity that never creates a surface — a headless compute
+  benchmark, say — is killed by the volumetric window manager with
+  `Timeout while requesting window placement`. Use the native binary above
+  instead.
+* Without a hand-tracking declaration, launches are blocked behind
+  `LaunchCheckControllerRequiredDialogActivity` when no controllers are on.
+  `android-xr/Cargo.toml` declares `oculus.software.handtracking` as
+  optional to avoid it.
 
 ## Architecture notes
 
@@ -98,14 +130,23 @@ mismatch rather than anything about versions. **Bump both together.**
 
 The renderer runs free at the headset's refresh rate, always drawing the
 most recent completed grid; inference runs on a worker thread and lands
-whenever it lands. Locking the display to a 40–60 ms encoder would be
-uncomfortable at best.
+whenever it lands. Locking the display to an 85 ms encoder would be
+unusable.
 
 `blade_graphics::Context` is `Send + Sync`, so an `Arc<Context>` can be
-shared. `meganeura::Session` is **not** `Send` — it owns a `CommandEncoder`
-holding raw Vulkan handles — so the worker receives the context and builds
-its session *in place* rather than being handed one. `tests/threading.rs`
-pins this down.
+shared. `meganeura::Session` is **not** `Send`, so the worker receives the
+context and builds its session *in place* rather than being handed one.
+`tests/threading.rs` pins this down.
+
+The reason is narrower than it first appears, and fixable: the only
+non-`Send` field anywhere in the chain is `ScratchBuffer::mapped`, a raw
+pointer into a persistently mapped allocation. `Buffer` carries the same
+kind of pointer and has `unsafe impl Send`/`Sync` already. Command buffers
+are not thread-affine in Vulkan — the spec asks only that a command pool be
+externally synchronized, which `&mut CommandEncoder` guarantees. A one-line
+`unsafe impl Send for ScratchBuffer` in blade makes `Session` `Send`
+(verified); the branch `command-encoder-send` carries it. The worker does
+not need it, so it is not pulled in here.
 
 What threading does not fix: both threads submit to the same Vulkan queue,
 and a long compute submission can still delay the render submission behind
@@ -199,14 +240,46 @@ f16 accumulation overflows on models with large activations. That makes the
 desktop figure directly comparable to what an Adreno will run, rather than a
 number from a kernel the Quest could never reach.
 
-### Expectations for the Quest 3
+### Measured on the Quest 3S
 
-Adreno 740 is not expected to expose `VK_KHR_cooperative_matrix` at all. At
-~11% of peak fp32 — the efficiency the same scalar kernel reaches on the
-3050 — a ~1.5–2 TFLOP/s Adreno suggests roughly 40–60 ms per encoder pass,
-so **15–25 Hz**. Dispatch overhead is worse on mobile, which is exactly why
-the RoPE fusion matters. This is the number the APK exists to replace with a
-real measurement.
+Adreno 740, Horizon OS v205, best of 3 warm:
+
+| Workload | Best | Effective |
+|---|---|---|
+| `matmul 201×384×384` | 0.63 ms | 94 GFLOP/s |
+| `matmul 201×384×1536` | 1.94 ms | 122 GFLOP/s |
+| `matmul 201×1536×384` | 1.98 ms | 120 GFLOP/s |
+| **DINOv3 @224 (14×14)** | **85.0 ms** | 110 GFLOP/s |
+| **DINOv3 @256 (16×16)** | **130.0 ms** | 96 GFLOP/s |
+
+`No cooperative matrix extension support` — `f32_tile=0, f16_tile=0`, as
+expected. About **9× slower than the RTX 3050**, i.e. ~11.8 Hz at 224².
+
+Session build is **0.3 s on device with the cache off**, so the plan cache
+is not needed for startup after all. Graph optimization and WGSL→SPIR-V for
+376 dispatches are simply not slow.
+
+**Two desktop conclusions did not survive contact with the device.**
+
+*256 is not nearly free.* On desktop it cost +15% for +30% tokens; here it
+costs **+51%** (85 → 130 ms). Desktop was dispatch-bound, so extra tokens
+rode along free; the Adreno is compute-bound, so they cost — superlinearly,
+since attention is O(N²). The app uses 224.
+
+*Dispatch count is not the lever here.* Summing the measured matmuls per
+layer — `4 × 0.63 + 1.94 + 1.98 = 6.44 ms`, times 12 layers — gives **77 ms
+of the 85 ms total**. Matmul is 91% of the frame, and all ~300 non-matmul
+dispatches together cost about 8 ms. Fusing RoPE would win a few
+milliseconds at most on device, however dominant it looked on desktop.
+
+The real headroom is in the matmul kernel: ~110 GFLOP/s against an Adreno
+740 fp32 peak somewhere near 1.5–2 TFLOP/s is roughly **6% of peak**. f16
+weights and compute are the obvious first move — Adreno runs fp16 at double
+rate, and meganeura already has `parameter_f16` — followed by tiling tuned
+for a 64-lane wave rather than NVIDIA's 32.
+
+Weight bandwidth is *not* the constraint: 21.6M params × 4 B = 86 MB per
+frame at ~50 GB/s is ~1.7 ms of an 85 ms frame.
 
 Whatever it turns out to be, inference has to run **decoupled from the render
 loop**: render at the headset's 72 Hz reprojecting the most recent decoded
@@ -234,11 +307,13 @@ Camera2 NDK headers at API 34.
 1. ~~Unblock the Android build~~ · ~~build the encoder graph~~ · ~~bench APK~~
 2. ~~PCA colouring~~ · ~~XR loop with async inference~~ — skeleton runs
    end to end on desktop; untested on device
-3. Measure on device; settle input resolution and inference rate
-4. Verify numerics against the reference, then fuse RoPE
+3. ~~Measure on device~~ — 85 ms at 224² on a Quest 3S (11.8 Hz)
+4. Verify numerics against the reference
 5. Passthrough camera (Quest 3/3S, Horizon OS v74+, 1280×960 YUV420 at
    60 Hz, `horizonos.permission.HEADSET_CAMERA`). Drops in as a
    `source::FrameSource`; for a POC the runtime permission prompt can be
    skipped with
    `adb shell pm grant <pkg> horizonos.permission.HEADSET_CAMERA`.
-6. A trained conv decoder for a true RGB roundtrip, replacing PCA colour
+6. Faster matmul on Adreno: f16 weights and compute first, then tiling for
+   a 64-lane wave. Currently ~6% of peak, and matmul is 91% of the frame.
+7. A trained conv decoder for a true RGB roundtrip, replacing PCA colour

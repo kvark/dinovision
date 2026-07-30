@@ -5,14 +5,15 @@
 //! `Arc<Context>` can be shared with a worker thread.
 //!
 //! `meganeura::Session` is **not** `Send`: it owns a
-//! `blade_graphics::CommandEncoder`, which holds `Box<[CommandBuffer]>` of
-//! raw Vulkan handles with no `Send` impl. A session cannot be built on one
-//! thread and moved to another. (Rust has no stable way to *assert* that
-//! negative, hence a comment rather than a test.)
+//! `blade_graphics::CommandEncoder`. The single offending field is
+//! `ScratchBuffer::mapped`, a raw pointer into a persistently mapped
+//! allocation — everything else is Vulkan handles, which are fine. (Rust has
+//! no stable way to *assert* a negative, hence a comment not a test.)
 //!
 //! That is why [`dinovision::inference`] hands the worker an
-//! `Arc<Context>` and has it construct the session in place. Making
-//! `CommandEncoder: Send` upstream in blade would remove the constraint.
+//! `Arc<Context>` and has it construct the session in place. A one-line
+//! `unsafe impl Send for ScratchBuffer` in blade lifts the constraint —
+//! verified, and on the `command-encoder-send` branch there.
 
 fn assert_send<T: Send>() {}
 fn assert_sync<T: Sync>() {}

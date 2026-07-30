@@ -240,11 +240,11 @@ pub fn main() {
     let info = context.device_information();
     info!("GPU: {} ({})", info.device_name, info.driver_name);
 
-    // 256 rather than 224: measured on desktop at 30% more tokens for 15%
-    // more time, and a 16x16 feature grid is meaningfully less coarse than
-    // 14x14 when it fills the whole field of view. Revisit once the device
-    // numbers are in.
-    let config = Config::vits16().at_resolution(256);
+    // 224, measured. Desktop suggested 256 was nearly free (+15% time for
+    // +30% tokens) because it was dispatch-bound there. On the Adreno it is
+    // compute-bound, and 256 costs +51% — 85 ms versus 130 ms — for one
+    // extra row and column of features. Not worth it.
+    let config = Config::vits16().at_resolution(224);
 
     let mut encoder = context.create_command_encoder(gpu::CommandEncoderDesc {
         name: "dinovision",
