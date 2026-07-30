@@ -25,6 +25,7 @@
 //! `BufferPiece` a render pass can write to directly.
 
 pub mod bench;
+pub mod decoder;
 pub mod dinov3;
 pub mod inference;
 pub mod pca;

@@ -33,11 +33,16 @@ use std::time::Instant;
 use crate::dinov3::Config;
 use crate::pca::{self, Basis};
 
-/// A completed inference result: one RGB triple per token.
+/// A completed inference result: a square RGB image, either the coarse
+/// feature colouring or a full reconstruction.
 #[derive(Debug, Clone)]
 pub struct FeatureGrid {
-    /// `[tokens, 3]`, row-major, including the prefix tokens at the front.
+    /// Row-major RGB. For [`Display::PcaColour`] this is `[tokens, 3]`
+    /// including the prefix tokens; for [`Display::Reconstruction`] it is
+    /// already `[grid * grid, 3]` with no prefix.
     pub colors: Vec<f32>,
+    /// Side length of the displayable square: the patch grid for PCA
+    /// colouring, the image size for a reconstruction.
     pub grid: usize,
     pub prefix_tokens: usize,
     /// Encoder wall time, for the on-screen/logged rate readout.
@@ -45,11 +50,25 @@ pub struct FeatureGrid {
 }
 
 impl FeatureGrid {
-    /// Patch colours only, with the CLS and register tokens dropped, laid
-    /// out as a `grid x grid` image ready to upload.
+    /// The displayable `grid × grid × 3` image, with any prefix tokens
+    /// dropped.
     pub fn patch_rgb(&self) -> &[f32] {
         &self.colors[self.prefix_tokens * pca::COMPONENTS..]
     }
+}
+
+/// What the encoder's output is turned into for display.
+#[derive(Clone, Debug)]
+pub enum Display {
+    /// Project patch features onto their top three principal components and
+    /// read those off as RGB. No training, one `[hidden, 3]` matmul, and a
+    /// `grid × grid` result. Shows what the features *distinguish*.
+    PcaColour,
+    /// Reconstruct RGB through the trained decoder — the actual roundtrip.
+    /// Produces a full `image_size × image_size` picture, so the readback
+    /// per frame is ~600 KB rather than ~3 KB. Shows what the features
+    /// *retain*.
+    Reconstruction(std::path::PathBuf),
 }
 
 /// What the worker is told to do next.
@@ -138,6 +157,7 @@ pub fn spawn(
     weights: Weights,
     plan_cache: Option<std::path::PathBuf>,
     submission_chunks: usize,
+    display: Display,
 ) -> Worker {
     let (tx, rx) = mpsc::channel();
     let latest = Arc::new(Mutex::new(None));
@@ -157,6 +177,7 @@ pub fn spawn(
                     weights,
                     plan_cache,
                     submission_chunks,
+                    display,
                     rx,
                     latest,
                     generation,
@@ -182,18 +203,26 @@ fn worker_main(
     weights: Weights,
     plan_cache: Option<std::path::PathBuf>,
     submission_chunks: usize,
+    display: Display,
     rx: mpsc::Receiver<Command>,
     latest: Arc<Mutex<Option<FeatureGrid>>>,
     generation: Arc<AtomicU64>,
     ready: Arc<AtomicBool>,
 ) {
-    // Graph: encoder, then the colour projection. Both the features and the
-    // colours are outputs — colours every frame (3 KB), features only when
-    // refitting the basis (300 KB), which is why they are separate.
+    // For PCA colouring both the colours and the features are outputs:
+    // colours every frame (3 KB), features only when refitting the basis
+    // (300 KB), which is why they are separate. A reconstruction needs
+    // neither — the decoder consumes the features inside the graph.
+    let reconstructing = matches!(display, Display::Reconstruction(_));
     let mut g = meganeura::Graph::new();
     let features = crate::dinov3::build_encoder(&mut g, &config);
-    let colors = pca::add_projection(&mut g, features, config.hidden_size);
-    g.set_outputs(vec![colors, features]);
+    if reconstructing {
+        let rgb = crate::decoder::attach_to_encoder(&mut g, &config, features);
+        g.set_outputs(vec![rgb]);
+    } else {
+        let colors = pca::add_projection(&mut g, features, config.hidden_size);
+        g.set_outputs(vec![colors, features]);
+    }
 
     let build_start = Instant::now();
     let (mut session, _) = meganeura::train::build(&g, meganeura::train::SessionConfig {
@@ -233,15 +262,33 @@ fn worker_main(
         }
     }
 
-    // Start with a placeholder basis so the first frame displays something,
-    // then refit from real features as soon as one arrives.
-    let mut basis = Basis::placeholder(config.hidden_size);
-    let mut refit_pending = true;
-    apply_basis(&mut session, &basis);
-
     let tokens = config.num_tokens();
-    let mut colors_out = vec![0.0f32; tokens * pca::COMPONENTS];
+    let mut basis = Basis::placeholder(config.hidden_size);
+    let mut refit_pending = false;
+    let mut colors_out;
     let mut features_out = vec![0.0f32; tokens * config.hidden_size];
+    // Reconstruction reads a planar [3, H, W] image; the renderer wants it
+    // interleaved, so keep a staging buffer for the transpose.
+    let mut planar = Vec::new();
+
+    match &display {
+        Display::PcaColour => {
+            // Start with a placeholder basis so the first frame displays
+            // something, then refit from real features as soon as one lands.
+            refit_pending = true;
+            apply_basis(&mut session, &basis);
+            colors_out = vec![0.0f32; tokens * pca::COMPONENTS];
+        }
+        Display::Reconstruction(path) => {
+            if let Err(e) = crate::decoder::load_parameters(&mut session, &g, path) {
+                log::error!("failed to load the decoder: {e}");
+                return;
+            }
+            let pixels = config.image_size * config.image_size;
+            planar = vec![0.0f32; 3 * pixels];
+            colors_out = vec![0.0f32; pixels * 3];
+        }
+    }
 
     ready.store(true, Ordering::Release);
 
@@ -259,7 +306,19 @@ fn worker_main(
         session.set_input("patches", &patches);
         session.step();
         session.wait();
-        session.read_output_by_index(0, &mut colors_out);
+
+        if reconstructing {
+            session.read_output_by_index(0, &mut planar);
+            // [3, H, W] → [H * W, 3].
+            let pixels = config.image_size * config.image_size;
+            for p in 0..pixels {
+                for c in 0..3 {
+                    colors_out[p * 3 + c] = planar[c * pixels + p];
+                }
+            }
+        } else {
+            session.read_output_by_index(0, &mut colors_out);
+        }
 
         if refit_pending {
             // Refitting needs the full feature matrix, so this frame pays
@@ -283,8 +342,16 @@ fn worker_main(
 
         let grid = FeatureGrid {
             colors: colors_out.clone(),
-            grid: config.grid(),
-            prefix_tokens: config.num_prefix_tokens(),
+            grid: if reconstructing {
+                config.image_size
+            } else {
+                config.grid()
+            },
+            prefix_tokens: if reconstructing {
+                0
+            } else {
+                config.num_prefix_tokens()
+            },
             latency_ms: start.elapsed().as_secs_f64() * 1000.0,
         };
         if let Ok(mut slot) = latest.lock() {

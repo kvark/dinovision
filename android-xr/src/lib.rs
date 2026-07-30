@@ -144,6 +144,7 @@ impl App {
             weights,
             cache_dir_exists.then_some(cache_path),
             read_chunks(),
+            dinovision::inference::Display::PcaColour,
         );
 
         Self {

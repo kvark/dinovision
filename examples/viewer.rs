@@ -117,6 +117,7 @@ impl Viewer {
 struct App {
     viewer: Option<Viewer>,
     weights: Option<std::path::PathBuf>,
+    decoder: Option<std::path::PathBuf>,
     monitor: usize,
 }
 
@@ -147,7 +148,20 @@ impl winit::application::ApplicationHandler for App {
             .expect("failed to create surface");
 
         let config = Config::vits16().at_resolution(224);
-        let view = GridView::new(&context, surface.info().format, config.grid());
+        // A reconstruction fills the whole image, so the display grid is the
+        // image size; PCA colouring only has one value per patch.
+        let display = match self.decoder.clone() {
+            Some(path) => {
+                log::info!("decoder: {}", path.display());
+                inference::Display::Reconstruction(path)
+            }
+            None => inference::Display::PcaColour,
+        };
+        let view_grid = match &display {
+            inference::Display::Reconstruction(_) => config.image_size,
+            inference::Display::PcaColour => config.grid(),
+        };
+        let view = GridView::new(&context, surface.info().format, view_grid);
 
         let weights = match self.weights.clone() {
             Some(p) => {
@@ -161,7 +175,7 @@ impl winit::application::ApplicationHandler for App {
         };
         // One submission: nothing else is competing for this GPU, so the
         // chunking that matters on a headset would only cost overhead.
-        let worker = inference::spawn(Arc::clone(&context), config.clone(), weights, None, 1);
+        let worker = inference::spawn(Arc::clone(&context), config.clone(), weights, None, 1, display);
 
         let source: Box<dyn FrameSource> = match dinovision::source::ScreenCapture::new(
             config.image_size,
@@ -254,6 +268,9 @@ fn main() {
         }
         ok
     });
+    // A decoder file switches the view from PCA colour to a real RGB
+    // reconstruction.
+    let decoder = args.next().map(std::path::PathBuf::from).filter(|p| p.exists());
     let monitor = args.next().and_then(|s| s.parse().ok()).unwrap_or(0);
 
     println!("R refits the colour basis · Esc quits");
@@ -264,6 +281,7 @@ fn main() {
         .run_app(&mut App {
             viewer: None,
             weights,
+            decoder,
             monitor,
         })
         .expect("event loop failed");

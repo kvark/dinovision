@@ -251,6 +251,25 @@ pub fn run_all(gpu: Arc<blade_graphics::Context>, iters: usize) -> Vec<Timing> {
         results.push(t);
     }
 
+    // ViT-S/16 is the smallest DINOv3 there is, so cheaper means fewer
+    // layers or fewer tokens rather than a smaller model. Measure both
+    // knobs, since which one to spend is a quality judgement that wants
+    // real numbers under it.
+    for layers in [6, 3] {
+        let c = base.clone().at_resolution(224).with_layers(layers);
+        let mut t = encoder_forward(gpu.clone(), &c, iters);
+        t.label = format!("dinov3 @224 {layers}L");
+        log::info!("{t}   ({layers} of 12 layers)");
+        results.push(t);
+    }
+    for size in [160, 128] {
+        let c = base.clone().at_resolution(size);
+        let mut t = encoder_forward(gpu.clone(), &c, iters);
+        t.label = format!("dinov3 vits16 @{size}");
+        log::info!("{t}   (grid {}x{})", c.grid(), c.grid());
+        results.push(t);
+    }
+
     // f16 weight storage halves weight traffic. Whether that shows up
     // depends on whether the device is short of bandwidth or of ALU, which
     // is exactly the thing worth measuring rather than reasoning about.

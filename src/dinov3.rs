@@ -74,6 +74,28 @@ impl Config {
         self
     }
 
+    /// Keep only the first `n` transformer layers.
+    ///
+    /// ViT-S/16 is already the smallest DINOv3 — the family only goes up
+    /// from here — so truncation is the way to get a cheaper encoder. Layers
+    /// are uniform in cost and dominate the frame, so this is very close to
+    /// a linear speedup: 6 of 12 layers runs about twice as fast.
+    ///
+    /// For *this* project it is better than it sounds. The later layers are
+    /// where DINO's semantic invariance is built, which is exactly where
+    /// colour and texture get discarded — so for reconstructing RGB, an
+    /// earlier layer both costs less and should retain more of what the
+    /// decoder needs. The trade is against semantic quality: PCA colouring
+    /// and any "same object, same colour" behaviour get worse.
+    ///
+    /// The decoder must be retrained for whichever depth is chosen; features
+    /// from layer 6 are not features from layer 12.
+    pub fn with_layers(mut self, n: usize) -> Self {
+        assert!(n > 0 && n <= 12, "DINOv3 ViT-S/16 has 12 layers, not {n}");
+        self.num_hidden_layers = n;
+        self
+    }
+
     /// Same weights, different input resolution. The patch grid scales
     /// with it, so cost grows quadratically — 224 gives a 14×14 grid at
     /// ~4.6 GMAC, 448 gives 28×28 at ~4× that.

@@ -70,7 +70,7 @@ fn main() {
 
     let config = Config::vits16().at_resolution(256);
     let gpu = dinovision::init_context(None).expect("failed to initialize GPU context");
-    let worker = inference::spawn(gpu, config.clone(), weights, None, 1);
+    let worker = inference::spawn(gpu, config.clone(), weights, None, 1, dinovision::inference::Display::PcaColour);
 
     // `DINOVISION_SOURCE=screen` grabs the desktop instead of the synthetic
     // scene, which is the quickest way to see the colouring against real

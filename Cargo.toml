@@ -25,6 +25,13 @@ xcap = { version = "0.9", optional = true }
 [dev-dependencies]
 env_logger = "0.11"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+# The viewer's windowing, kept off Android: winit drags in android-activity,
+# which then fails to build for aarch64-linux-android when no backend
+# feature is selected — and it has no business there anyway, since the
+# on-device benchmark is a plain native binary and the XR app has its own
+# activity.
+[target.'cfg(not(target_os = "android"))'.dev-dependencies]
 winit = "0.30"
 
 [features]
@@ -58,3 +65,7 @@ path = "examples/preview.rs"
 name = "viewer"
 path = "examples/viewer.rs"
 required-features = ["capture"]
+
+[[example]]
+name = "train_decoder"
+path = "examples/train_decoder.rs"
