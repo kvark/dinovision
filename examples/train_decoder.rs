@@ -141,8 +141,12 @@ fn main() {
     let weights = PathBuf::from(args.next().expect("need the DINOv3 checkpoint"));
     let steps: usize = args.next().and_then(|s| s.parse().ok()).unwrap_or(3000);
     let max_images: usize = args.next().and_then(|s| s.parse().ok()).unwrap_or(2500);
+    // Truncating the encoder is the cheapest way to speed it up on a
+    // headset, and the later layers are where colour gets discarded, so a
+    // shallower encoder may reconstruct better as well as faster.
+    let layers: usize = args.next().and_then(|s| s.parse().ok()).unwrap_or(12);
 
-    let config = Config::vits16().at_resolution(224);
+    let config = Config::vits16().at_resolution(224).with_layers(layers);
     let gpu = dinovision::init_context(None).expect("GPU context");
 
     // ---- Phase 1: encode the dataset once ----
@@ -211,7 +215,7 @@ fn main() {
     init_parameters(&mut session, &g);
     session.set_adam(2e-3, 0.9, 0.999, 1e-8);
     log::info!(
-        "training {} decoder parameters for {steps} steps, batch {BATCH}",
+        "training {} decoder parameters for {steps} steps, batch {BATCH}, encoder depth {layers}",
         decoder::parameter_count(&config)
     );
 
