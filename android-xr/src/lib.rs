@@ -39,6 +39,31 @@ const MAX_EYES: usize = 2;
 /// bring-up, a path outside the APK avoids a rebuild per weight change.
 const WEIGHTS_PATH: &str = "/data/local/tmp/dinovision/model.safetensors";
 
+/// Minimum gap between inference submissions, in milliseconds, read from a
+/// pushed file so it can be changed without rebuilding:
+///
+/// ```text
+/// adb shell "echo 300 > /data/local/tmp/dinovision/inference_interval_ms"
+/// ```
+///
+/// Inference and rendering share one Vulkan queue, so a long compute
+/// submission delays the frame queued behind it. Left unthrottled the
+/// worker resubmits the instant it finishes, so the GPU is never free and
+/// the render loop is dragged down to the encoder's cadence. Raising this
+/// trades feature-update rate for frame rate. A very large value disables
+/// inference entirely, which is how the renderer's standalone cost is
+/// measured.
+const INTERVAL_PATH: &str = "/data/local/tmp/dinovision/inference_interval_ms";
+
+fn read_interval() -> Duration {
+    let ms = std::fs::read_to_string(INTERVAL_PATH)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    info!("inference interval: {ms} ms");
+    Duration::from_millis(ms)
+}
+
 struct App {
     surface: gpu::XrSurface,
     view: GridView,
@@ -49,6 +74,9 @@ struct App {
     frames: u64,
     last_report: Instant,
     inference_count: u64,
+    /// Minimum gap between inference submissions. See [`INTERVAL_PATH`].
+    interval: Duration,
+    last_submit: Instant,
 }
 
 impl App {
@@ -94,6 +122,8 @@ impl App {
             frames: 0,
             last_report: Instant::now(),
             inference_count: 0,
+            interval: read_interval(),
+            last_submit: Instant::now(),
         }
     }
 
@@ -102,10 +132,13 @@ impl App {
         // offered meanwhile are dropped rather than queued — a queued frame
         // would be stale by the time it ran.
         if self.worker.is_ready()
+            && self.last_submit.elapsed() >= self.interval
             && let Some(rgb) = self.source.next_frame()
         {
             let patches = dinovision::preprocess::patches_from_rgb8(rgb, &self.config);
-            self.worker.submit(patches);
+            if self.worker.submit(patches) {
+                self.last_submit = Instant::now();
+            }
         }
 
         // Pick up a completed result, if there is a new one.
