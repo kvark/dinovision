@@ -101,9 +101,163 @@ impl FrameSource for TestPattern {
     }
 }
 
+/// Centre-crop an interleaved RGBA image to a square and resample it down
+/// to `size`, dropping alpha.
+///
+/// Box-averaging rather than nearest: a patch embedding sees 16×16 pixels,
+/// and point-sampling a 2560-wide screen down to 224 would alias hard
+/// enough to change what the features encode. Cheap here — it runs once per
+/// captured frame, not per patch.
+pub fn square_downscale_rgba(rgba: &[u8], width: usize, height: usize, size: usize) -> Vec<u8> {
+    let side = width.min(height);
+    let x0 = (width - side) / 2;
+    let y0 = (height - side) / 2;
+
+    let mut out = vec![0u8; size * size * 3];
+    for oy in 0..size {
+        let sy0 = y0 + oy * side / size;
+        let sy1 = (y0 + (oy + 1) * side / size).max(sy0 + 1);
+        for ox in 0..size {
+            let sx0 = x0 + ox * side / size;
+            let sx1 = (x0 + (ox + 1) * side / size).max(sx0 + 1);
+
+            let mut acc = [0u32; 3];
+            let mut n = 0u32;
+            for sy in sy0..sy1.min(height) {
+                for sx in sx0..sx1.min(width) {
+                    let i = (sy * width + sx) * 4;
+                    acc[0] += rgba[i] as u32;
+                    acc[1] += rgba[i + 1] as u32;
+                    acc[2] += rgba[i + 2] as u32;
+                    n += 1;
+                }
+            }
+            let n = n.max(1);
+            let o = (oy * size + ox) * 3;
+            for c in 0..3 {
+                out[o + c] = (acc[c] / n) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Live screen capture.
+///
+/// Exists mostly so the whole pipeline can be developed and demonstrated
+/// without a headset: it is the same `FrameSource` contract the Quest
+/// passthrough camera will implement, so the capture loop, colour handling,
+/// and downscale are all exercised here first.
+#[cfg(feature = "capture")]
+pub struct ScreenCapture {
+    monitor: xcap::Monitor,
+    size: usize,
+    buf: Vec<u8>,
+}
+
+#[cfg(feature = "capture")]
+impl ScreenCapture {
+    /// Capture the monitor at `index`, or the primary one if out of range.
+    pub fn new(size: usize, index: usize) -> Result<Self, Box<dyn std::error::Error>> {
+        let monitors = xcap::Monitor::all()?;
+        if monitors.is_empty() {
+            return Err("no monitors found".into());
+        }
+        for (i, m) in monitors.iter().enumerate() {
+            log::info!(
+                "monitor {i}: {}x{}{}",
+                m.width().unwrap_or(0),
+                m.height().unwrap_or(0),
+                if i == index { " (selected)" } else { "" }
+            );
+        }
+        let monitor = monitors
+            .into_iter()
+            .nth(index)
+            .ok_or("monitor index out of range")?;
+        Ok(Self {
+            monitor,
+            size,
+            buf: vec![128; size * size * 3],
+        })
+    }
+}
+
+#[cfg(feature = "capture")]
+impl FrameSource for ScreenCapture {
+    fn size(&self) -> usize {
+        self.size
+    }
+
+    fn next_frame(&mut self) -> Option<&[u8]> {
+        // A dropped frame is not worth failing over — the previous one is
+        // still displayable, and capture hiccups when windows change.
+        match self.monitor.capture_image() {
+            Ok(image) => {
+                let (w, h) = (image.width() as usize, image.height() as usize);
+                self.buf = square_downscale_rgba(&image.into_raw(), w, h, self.size);
+                Some(&self.buf)
+            }
+            Err(e) => {
+                log::warn!("screen capture failed: {e}");
+                None
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn downscale_centre_crops_and_averages() {
+        // A 40×20 image: left half red, right half blue. The centre crop is
+        // the middle 20×20, which straddles the boundary evenly.
+        let (w, h) = (40usize, 20usize);
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                let c = if x < w / 2 { [255, 0, 0] } else { [0, 0, 255] };
+                rgba[i..i + 3].copy_from_slice(&c);
+                rgba[i + 3] = 255;
+            }
+        }
+
+        let out = square_downscale_rgba(&rgba, w, h, 4);
+        assert_eq!(out.len(), 4 * 4 * 3);
+        // Left column should be red, right column blue.
+        let px = |x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [out[i], out[i + 1], out[i + 2]]
+        };
+        assert_eq!(px(0, 0), [255, 0, 0], "left edge should be red");
+        assert_eq!(px(3, 0), [0, 0, 255], "right edge should be blue");
+    }
+
+    #[test]
+    fn downscale_averages_rather_than_point_samples() {
+        // Alternating single-pixel columns must average to grey, not pick
+        // one extreme. Point sampling would give 0 or 255.
+        let (w, h) = (64usize, 64usize);
+        let mut rgba = vec![255u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let v = if x % 2 == 0 { 0 } else { 255 };
+                let i = (y * w + x) * 4;
+                rgba[i..i + 3].copy_from_slice(&[v, v, v]);
+            }
+        }
+        let out = square_downscale_rgba(&rgba, w, h, 8);
+        for px in out.chunks_exact(3) {
+            assert!(
+                (100..=155).contains(&px[0]),
+                "expected mid-grey from averaging, got {}",
+                px[0]
+            );
+        }
+    }
 
     #[test]
     fn test_pattern_has_spatial_structure() {

@@ -24,8 +24,9 @@ this is not yet "seeing the world through DINO".
 | `src/pca.rs` | Features → RGB: on-device PCA fit, folded into the graph as one matmul |
 | `src/inference.rs` | The worker thread that owns the session and publishes feature grids |
 | `src/render.rs` | Full-screen view of the coloured grid |
-| `src/source.rs` | Where frames come from; the seam the camera slots into |
+| `src/source.rs` | Where frames come from: test pattern, screen capture, and the seam the Quest camera slots into |
 | `src/bench.rs` | Throughput measurement, shared by desktop and device |
+| `examples/viewer.rs` | Live windowed viewer over screen capture |
 | `examples/preview.rs` | Runs the whole pipeline on desktop and writes a PNG |
 | `examples/bench.rs` | Desktop benchmark runner |
 | `examples/verify.rs` | Numerics comparison against the HuggingFace reference |
@@ -34,6 +35,21 @@ this is not yet "seeing the world through DINO".
 | `tools/dump_reference.py` | Produces the reference dump `verify` consumes |
 
 ## Running
+
+**Live, in a window, no headset needed.** Screen capture through the same
+pipeline the headset runs:
+
+```sh
+cargo run --release --features capture --example viewer -- [model.safetensors] [monitor]
+```
+
+`R` refits the colour basis (worth doing after pointing it at something
+new), `Esc` quits. The window title reports display and inference rates.
+
+This is the demo, and it is also how the passthrough-camera work gets
+de-risked: capture loop, downscale, and asynchronous-frame structure are all
+identical, so the Quest camera becomes one more `source::FrameSource` with
+nothing around it changing.
 
 Run the whole pipeline on desktop and look at the result — inference
 worker, PCA fit, colour projection, everything but OpenXR:

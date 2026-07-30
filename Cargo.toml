@@ -18,15 +18,22 @@ blade-macros = "0.3"
 half = "2"
 log = "0.4"
 
+# Desktop screen capture. Optional so the Android crate never sees it —
+# it drags in a windowing stack that has no business on a headset.
+xcap = { version = "0.9", optional = true }
+
 [dev-dependencies]
 env_logger = "0.11"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+winit = "0.30"
 
 [features]
 default = []
 # Desktop-only: lets the tools fetch weights straight from the Hub. The
 # on-device crate never enables it.
 hub = ["meganeura/hub"]
+# Live screen capture as a `source::FrameSource`.
+capture = ["dep:xcap"]
 
 # Tools live in examples/ rather than src/bin/ so they can use
 # dev-dependencies, matching meganeura's own layout.
@@ -46,3 +53,8 @@ meganeura = { path = "../meganeura" }
 [[example]]
 name = "preview"
 path = "examples/preview.rs"
+
+[[example]]
+name = "viewer"
+path = "examples/viewer.rs"
+required-features = ["capture"]

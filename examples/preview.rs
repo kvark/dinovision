@@ -72,7 +72,19 @@ fn main() {
     let gpu = dinovision::init_context(None).expect("failed to initialize GPU context");
     let worker = inference::spawn(gpu, config.clone(), weights, None, 1);
 
-    let mut source = TestPattern::new(config.image_size);
+    // `DINOVISION_SOURCE=screen` grabs the desktop instead of the synthetic
+    // scene, which is the quickest way to see the colouring against real
+    // imagery without opening a window.
+    let mut source: Box<dyn FrameSource> = match std::env::var("DINOVISION_SOURCE").as_deref() {
+        #[cfg(feature = "capture")]
+        Ok("screen") => match dinovision::source::ScreenCapture::new(config.image_size, 0) {
+            Ok(s) => Box::new(s),
+            Err(e) => panic!("screen capture unavailable: {e}"),
+        },
+        #[cfg(not(feature = "capture"))]
+        Ok("screen") => panic!("rebuild with --features capture for screen capture"),
+        _ => Box::new(TestPattern::new(config.image_size)),
+    };
     let mut last_frame: Vec<u8> = Vec::new();
 
     // Let the session build, then run a few frames so the PCA basis is
