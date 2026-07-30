@@ -137,6 +137,7 @@ pub fn spawn(
     config: Config,
     weights: Weights,
     plan_cache: Option<std::path::PathBuf>,
+    submission_chunks: usize,
 ) -> Worker {
     let (tx, rx) = mpsc::channel();
     let latest = Arc::new(Mutex::new(None));
@@ -150,7 +151,17 @@ pub fn spawn(
         std::thread::Builder::new()
             .name("dinovision-inference".into())
             .spawn(move || {
-                worker_main(gpu, config, weights, plan_cache, rx, latest, generation, ready);
+                worker_main(
+                    gpu,
+                    config,
+                    weights,
+                    plan_cache,
+                    submission_chunks,
+                    rx,
+                    latest,
+                    generation,
+                    ready,
+                );
             })
             .expect("failed to spawn inference thread")
     };
@@ -170,6 +181,7 @@ fn worker_main(
     config: Config,
     weights: Weights,
     plan_cache: Option<std::path::PathBuf>,
+    submission_chunks: usize,
     rx: mpsc::Receiver<Command>,
     latest: Arc<Mutex<Option<FeatureGrid>>>,
     generation: Arc<AtomicU64>,
@@ -194,6 +206,11 @@ fn worker_main(
         "inference session ready in {:.1} s",
         build_start.elapsed().as_secs_f64()
     );
+
+    // Hand the queue back periodically so the renderer can get a frame in.
+    // One long submission is faster in isolation but starves everything
+    // else sharing the device.
+    session.set_submission_chunks(submission_chunks);
 
     match weights {
         Weights::SafeTensors(path) => {

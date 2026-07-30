@@ -37,6 +37,17 @@ pub struct Config {
     /// `false` selects the plain GELU MLP; DINOv3 only gates on ViT-L and
     /// larger. Gated MLPs are not implemented here yet.
     pub use_gated_mlp: bool,
+    /// Store the projection weights as f16, halving weight traffic from
+    /// 86 MB to 43 MB per forward pass.
+    ///
+    /// Storage only — meganeura's generated matmul reads `array<f16>` and
+    /// converts to f32 for the arithmetic, so this buys bandwidth, not ALU
+    /// rate. Whether that helps depends on which of the two the device is
+    /// short of; measure with `examples/bench` rather than assuming.
+    ///
+    /// Norms, biases, and LayerScale stay f32: they are a rounding error in
+    /// size and the most precision-sensitive parts of the network.
+    pub f16_weights: bool,
 }
 
 impl Config {
@@ -53,7 +64,14 @@ impl Config {
             layer_norm_eps: 1e-5,
             rope_theta: 100.0,
             use_gated_mlp: false,
+            f16_weights: false,
         }
+    }
+
+    /// Enable f16 weight storage. See [`Config::f16_weights`].
+    pub fn with_f16_weights(mut self, enabled: bool) -> Self {
+        self.f16_weights = enabled;
+        self
     }
 
     /// Same weights, different input resolution. The patch grid scales
@@ -241,6 +259,16 @@ pub fn build_encoder(g: &mut Graph, config: &Config) -> NodeId {
     let tokens = config.num_tokens();
     let prefix = config.num_prefix_tokens();
 
+    // Projection weights, in whichever storage the config asks for. Only
+    // the large 2D matrices participate; everything else stays f32.
+    let weight = |g: &mut Graph, name: &str, shape: &[usize]| {
+        if config.f16_weights {
+            g.parameter_f16(name, shape)
+        } else {
+            g.parameter(name, shape)
+        }
+    };
+
     // --- Patch embedding ---
     //
     // The reference applies a Conv2d with kernel == stride == patch_size,
@@ -287,10 +315,10 @@ pub fn build_encoder(g: &mut Graph, config: &Config) -> NodeId {
         let n1_b = g.parameter(&format!("{p}.norm1.bias"), &[hidden]);
         let h = g.layer_norm(x, n1_w, n1_b, eps);
 
-        let wq = g.parameter(&format!("{p}.attention.q_proj.weight"), &[hidden, hidden]);
+        let wq = weight(g, &format!("{p}.attention.q_proj.weight"), &[hidden, hidden]);
         let bq = g.parameter(&format!("{p}.attention.q_proj.bias"), &[hidden]);
-        let wk = g.parameter(&format!("{p}.attention.k_proj.weight"), &[hidden, hidden]);
-        let wv = g.parameter(&format!("{p}.attention.v_proj.weight"), &[hidden, hidden]);
+        let wk = weight(g, &format!("{p}.attention.k_proj.weight"), &[hidden, hidden]);
+        let wv = weight(g, &format!("{p}.attention.v_proj.weight"), &[hidden, hidden]);
         let bv = g.parameter(&format!("{p}.attention.v_proj.bias"), &[hidden]);
 
         let q = g.matmul(h, wq);
@@ -307,7 +335,7 @@ pub fn build_encoder(g: &mut Graph, config: &Config) -> NodeId {
         // scales by head_dim^-0.5 internally, matching the reference.
         let attn = g.full_attention(q, k, v, heads, heads, head_dim);
 
-        let wo = g.parameter(&format!("{p}.attention.o_proj.weight"), &[hidden, hidden]);
+        let wo = weight(g, &format!("{p}.attention.o_proj.weight"), &[hidden, hidden]);
         let bo = g.parameter(&format!("{p}.attention.o_proj.bias"), &[hidden]);
         let attn = g.matmul(attn, wo);
         let attn = g.bias_add(attn, bo);
@@ -324,12 +352,12 @@ pub fn build_encoder(g: &mut Graph, config: &Config) -> NodeId {
         let n2_b = g.parameter(&format!("{p}.norm2.bias"), &[hidden]);
         let h = g.layer_norm(x, n2_w, n2_b, eps);
 
-        let up_w = g.parameter(&format!("{p}.mlp.up_proj.weight"), &[
+        let up_w = weight(g, &format!("{p}.mlp.up_proj.weight"), &[
             hidden,
             config.intermediate_size,
         ]);
         let up_b = g.parameter(&format!("{p}.mlp.up_proj.bias"), &[config.intermediate_size]);
-        let down_w = g.parameter(&format!("{p}.mlp.down_proj.weight"), &[
+        let down_w = weight(g, &format!("{p}.mlp.down_proj.weight"), &[
             config.intermediate_size,
             hidden,
         ]);

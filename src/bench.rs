@@ -103,7 +103,7 @@ pub fn fill_parameters(session: &mut Session, graph: &Graph) {
     }
 }
 
-fn time_session(session: &mut Session, label: &str, macs: u64, iters: usize) -> Timing {
+pub(crate) fn time_session(session: &mut Session, label: &str, macs: u64, iters: usize) -> Timing {
     // One untimed run: the first step pays for pipeline warm-up and any
     // lazily-created resources.
     session.step();
@@ -250,6 +250,35 @@ pub fn run_all(gpu: Arc<blade_graphics::Context>, iters: usize) -> Vec<Timing> {
         );
         results.push(t);
     }
+
+    // f16 weight storage halves weight traffic. Whether that shows up
+    // depends on whether the device is short of bandwidth or of ALU, which
+    // is exactly the thing worth measuring rather than reasoning about.
+    let f16 = base.clone().at_resolution(224).with_f16_weights(true);
+    let mut t = encoder_forward(gpu.clone(), &f16, iters);
+    t.label = "dinov3 vits16 @224 f16w".to_string();
+    log::info!("{t}   (f16 weight storage, f32 arithmetic)");
+    results.push(t);
+
+    // Chunked submission should cost a little throughput — several submits
+    // instead of one — in exchange for letting a co-tenant interleave. This
+    // measures the price when nothing else is on the queue.
+    let chunked = base.clone().at_resolution(224);
+    let (mut session, g) = build_encoder_session(gpu, &chunked, None);
+    session.set_submission_chunks(12);
+    fill_parameters(&mut session, &g);
+    session.set_input(
+        "patches",
+        &vec![0.1f32; chunked.num_patches() * chunked.patch_dim()],
+    );
+    let t = time_session(
+        &mut session,
+        "dinov3 vits16 @224 x12",
+        chunked.forward_macs(),
+        iters,
+    );
+    log::info!("{t}   (12 submissions instead of 1)");
+    results.push(t);
 
     results
 }

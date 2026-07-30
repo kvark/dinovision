@@ -55,6 +55,24 @@ const WEIGHTS_PATH: &str = "/data/local/tmp/dinovision/model.safetensors";
 /// measured.
 const INTERVAL_PATH: &str = "/data/local/tmp/dinovision/inference_interval_ms";
 
+/// How many submissions the encoder is split across, same override
+/// mechanism as the interval.
+const CHUNKS_PATH: &str = "/data/local/tmp/dinovision/submission_chunks";
+
+/// One chunk per transformer layer, roughly. At ~135 ms for the whole
+/// encoder that is ~11 ms of queue occupancy at a time, which fits inside a
+/// 90 Hz frame budget instead of blowing through eleven of them.
+const DEFAULT_CHUNKS: usize = 12;
+
+fn read_chunks() -> usize {
+    let n = std::fs::read_to_string(CHUNKS_PATH)
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_CHUNKS);
+    info!("submission chunks: {n}");
+    n
+}
+
 /// Measured on a Quest 3S at 224², where the encoder takes ~135 ms:
 ///
 /// | interval | render | inference |
@@ -125,6 +143,7 @@ impl App {
             config.clone(),
             weights,
             cache_dir_exists.then_some(cache_path),
+            read_chunks(),
         );
 
         Self {

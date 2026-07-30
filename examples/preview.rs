@@ -70,7 +70,7 @@ fn main() {
 
     let config = Config::vits16().at_resolution(256);
     let gpu = dinovision::init_context(None).expect("failed to initialize GPU context");
-    let worker = inference::spawn(gpu, config.clone(), weights, None);
+    let worker = inference::spawn(gpu, config.clone(), weights, None, 1);
 
     let mut source = TestPattern::new(config.image_size);
     let mut last_frame: Vec<u8> = Vec::new();
