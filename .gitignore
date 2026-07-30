@@ -1,0 +1,10 @@
+/target
+
+# Reference dumps from tools/dump_reference.py — weights and tensor blobs,
+# tens of megabytes, and regenerable.
+/ref
+*.safetensors
+*.bin
+
+# Compiled meganeura execution plans
+*.plan

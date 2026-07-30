@@ -1,0 +1,255 @@
+//! Throughput measurement, shared by the desktop and on-device entry
+//! points.
+//!
+//! The question this exists to answer: the Adreno in a Quest 3 is not
+//! expected to expose `VK_KHR_cooperative_matrix`, so meganeura will fall
+//! back to its register-tiled scalar matmul. Whether the encoder then
+//! lands at 20 ms or 200 ms per frame decides the input resolution, the
+//! inference rate, and whether the render loop has to be decoupled from
+//! inference (it almost certainly does).
+//!
+//! Everything here reports achieved GFLOP/s next to the theoretical MAC
+//! count, so a number that looks fast can be checked against what the
+//! device could possibly do.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use meganeura::graph::Op;
+use meganeura::train::{Mode, SessionConfig};
+use meganeura::{Graph, Session};
+
+use crate::dinov3::Config;
+
+/// One timing result.
+#[derive(Debug, Clone)]
+pub struct Timing {
+    pub label: String,
+    /// Best observed iteration — the closest thing to the device's real
+    /// capability, least polluted by scheduler noise.
+    pub best_ms: f64,
+    pub mean_ms: f64,
+    /// Multiply-accumulates per iteration, for the GFLOP/s figure.
+    pub macs: u64,
+}
+
+impl Timing {
+    /// Achieved GFLOP/s, counting a multiply-accumulate as two operations.
+    pub fn gflops(&self) -> f64 {
+        (self.macs as f64 * 2.0) / (self.best_ms / 1000.0) / 1e9
+    }
+}
+
+impl std::fmt::Display for Timing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:<28} best {:>8.2} ms  mean {:>8.2} ms  {:>7.1} GFLOP/s",
+            self.label,
+            self.best_ms,
+            self.mean_ms,
+            self.gflops()
+        )
+    }
+}
+
+/// Log the device identity and whether cooperative matrix is usable.
+///
+/// This is the single most important line of the whole benchmark: it
+/// determines which matmul kernel every subsequent number came from.
+pub fn describe_device(gpu: &blade_graphics::Context) {
+    let info = gpu.device_information();
+    log::info!("device       : {}", info.device_name);
+    log::info!("driver       : {} {}", info.driver_name, info.driver_info);
+
+    let caps = meganeura::runtime::auto_tune(gpu, 0).coop_caps;
+    if caps.f16_tile == 0 && caps.f32_tile == 0 {
+        log::warn!(
+            "coop matrix  : NOT AVAILABLE — expect the register-tiled scalar matmul"
+        );
+    } else {
+        log::info!(
+            "coop matrix  : available (f32 tile {}, f16 tile {})",
+            caps.f32_tile,
+            caps.f16_tile
+        );
+    }
+}
+
+/// Fill every parameter with small deterministic pseudo-random values.
+///
+/// Timing is not sensitive to weight *values*, but leaving parameters at
+/// zero would make every activation zero, and a benchmark whose data is
+/// entirely one value invites doubt about data-dependent fast paths.
+/// Cheap insurance.
+fn fill_parameters(session: &mut Session, graph: &Graph) {
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let mut scratch = Vec::new();
+    for node in graph.nodes() {
+        let Op::Parameter { name } = &node.op else {
+            continue;
+        };
+        scratch.clear();
+        scratch.reserve(node.ty.num_elements());
+        for _ in 0..node.ty.num_elements() {
+            // xorshift64*, inlined to avoid a dependency.
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let bits = state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40;
+            scratch.push((bits as f32 / (1u32 << 24) as f32 - 0.5) * 0.05);
+        }
+        session.set_parameter(name, &scratch);
+    }
+}
+
+fn time_session(session: &mut Session, label: &str, macs: u64, iters: usize) -> Timing {
+    // One untimed run: the first step pays for pipeline warm-up and any
+    // lazily-created resources.
+    session.step();
+    session.wait();
+
+    let mut best = f64::INFINITY;
+    let mut total = 0.0;
+    for _ in 0..iters {
+        let start = Instant::now();
+        session.step();
+        session.wait();
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        best = best.min(ms);
+        total += ms;
+    }
+
+    Timing {
+        label: label.to_string(),
+        best_ms: best,
+        mean_ms: total / iters as f64,
+        macs,
+    }
+}
+
+/// Time a bare `[m, k] @ [k, n]` matmul.
+///
+/// Run at the shapes the encoder actually uses, so the result is an upper
+/// bound on what the encoder could reach rather than a peak-throughput
+/// number from an unrepresentatively large matrix.
+pub fn matmul_throughput(
+    gpu: Arc<blade_graphics::Context>,
+    m: usize,
+    k: usize,
+    n: usize,
+    iters: usize,
+) -> Timing {
+    let mut g = Graph::new();
+    let a = g.input("a", &[m, k]);
+    let b = g.parameter("b", &[k, n]);
+    let y = g.matmul(a, b);
+    g.set_outputs(vec![y]);
+
+    let (mut session, _) = meganeura::train::build(&g, SessionConfig {
+        mode: Mode::Inference,
+        gpu: Some(gpu),
+        ..Default::default()
+    });
+    fill_parameters(&mut session, &g);
+    session.set_input("a", &vec![0.01f32; m * k]);
+
+    time_session(
+        &mut session,
+        &format!("matmul {m}x{k}x{n}"),
+        (m * k * n) as u64,
+        iters,
+    )
+}
+
+/// Build an encoder session on the shared context.
+///
+/// Weights are left to the caller: [`crate::weights::load_encoder`] for
+/// real features, [`fill_parameters`] for pure timing.
+pub fn build_encoder_session(
+    gpu: Arc<blade_graphics::Context>,
+    config: &Config,
+    cache: Option<&std::path::Path>,
+) -> (Session, Graph) {
+    let mut g = Graph::new();
+    let out = crate::dinov3::build_encoder(&mut g, config);
+    g.set_outputs(vec![out]);
+
+    let build_start = Instant::now();
+    let (session, _) = meganeura::train::build(&g, SessionConfig {
+        mode: Mode::Inference,
+        gpu: Some(gpu),
+        cache,
+        ..Default::default()
+    });
+    // Worth reporting separately: on a mobile CPU, graph optimization plus
+    // WGSL-to-SPIR-V for every kernel is slow enough to matter at startup,
+    // and it is exactly what the plan cache is meant to remove.
+    log::info!(
+        "session build: {:.1} s (cache {})",
+        build_start.elapsed().as_secs_f64(),
+        if cache.is_some() { "on" } else { "off" }
+    );
+    (session, g)
+}
+
+/// Time a full DINOv3 forward pass with synthetic weights.
+pub fn encoder_forward(
+    gpu: Arc<blade_graphics::Context>,
+    config: &Config,
+    iters: usize,
+) -> Timing {
+    let (mut session, g) = build_encoder_session(gpu, config, None);
+    fill_parameters(&mut session, &g);
+    session.set_input(
+        "patches",
+        &vec![0.1f32; config.num_patches() * config.patch_dim()],
+    );
+
+    time_session(
+        &mut session,
+        &format!("dinov3 vits16 @{}", config.image_size),
+        config.forward_macs(),
+        iters,
+    )
+}
+
+/// The full benchmark: device identity, matmul throughput at the shapes
+/// the encoder uses, then the encoder itself across candidate input
+/// resolutions.
+pub fn run_all(gpu: Arc<blade_graphics::Context>, iters: usize) -> Vec<Timing> {
+    describe_device(&gpu);
+
+    let base = Config::vits16();
+    let tokens = base.num_tokens();
+    let hidden = base.hidden_size;
+    let mut results = Vec::new();
+
+    // The three matmul shapes that dominate a ViT-S forward pass.
+    for (m, k, n) in [
+        (tokens, hidden, hidden),                  // Q/K/V/output projection
+        (tokens, hidden, base.intermediate_size),  // MLP up
+        (tokens, base.intermediate_size, hidden),  // MLP down
+    ] {
+        let t = matmul_throughput(gpu.clone(), m, k, n, iters);
+        log::info!("{t}");
+        results.push(t);
+    }
+
+    // 224 is the reference resolution (14×14 features); 256 buys a 16×16
+    // grid for ~30% more work. Anything larger is unlikely to fit a
+    // real-time budget, which is what these numbers will confirm or deny.
+    for size in [224, 256] {
+        let config = base.clone().at_resolution(size);
+        let t = encoder_forward(gpu.clone(), &config, iters);
+        log::info!(
+            "{t}   (grid {}x{}, {} tokens)",
+            config.grid(),
+            config.grid(),
+            config.num_tokens()
+        );
+        results.push(t);
+    }
+
+    results
+}

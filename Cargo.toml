@@ -1,0 +1,42 @@
+[package]
+name = "dinovision"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+members = ["android"]
+
+[dependencies]
+# Pinned to the exact blade-graphics revision meganeura depends on. Both
+# crates must resolve to the *same* blade-graphics so the
+# `Arc<blade_graphics::Context>` we create for rendering is the same type
+# meganeura's `SessionConfig::gpu` accepts. Bump both together.
+blade-graphics = { version = "0.8.4", git = "https://github.com/kvark/blade", rev = "ba0fb5a6f2b5462c3e5796f8ce06b3b3d580adac" }
+meganeura = { version = "0.2", default-features = false }
+bytemuck = { version = "1", features = ["derive"] }
+half = "2"
+log = "0.4"
+
+[dev-dependencies]
+env_logger = "0.11"
+
+[features]
+default = []
+# Desktop-only: lets the tools fetch weights straight from the Hub. The
+# on-device crate never enables it.
+hub = ["meganeura/hub"]
+
+# Tools live in examples/ rather than src/bin/ so they can use
+# dev-dependencies, matching meganeura's own layout.
+[[example]]
+name = "bench"
+path = "examples/bench.rs"
+
+[[example]]
+name = "verify"
+path = "examples/verify.rs"
+
+# Local checkout: the Android build fix (hf-hub behind a feature,
+# tokenizers moved to dev-dependencies) is not upstream yet.
+[patch.crates-io]
+meganeura = { path = "../meganeura" }
