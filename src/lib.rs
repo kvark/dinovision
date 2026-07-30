@@ -26,7 +26,11 @@
 
 pub mod bench;
 pub mod dinov3;
+pub mod inference;
+pub mod pca;
 pub mod preprocess;
+pub mod render;
+pub mod source;
 pub mod weights;
 
 use std::sync::Arc;

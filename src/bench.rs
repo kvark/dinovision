@@ -82,7 +82,7 @@ pub fn describe_device(gpu: &blade_graphics::Context) {
 /// zero would make every activation zero, and a benchmark whose data is
 /// entirely one value invites doubt about data-dependent fast paths.
 /// Cheap insurance.
-fn fill_parameters(session: &mut Session, graph: &Graph) {
+pub fn fill_parameters(session: &mut Session, graph: &Graph) {
     let mut state = 0x2545_F491_4F6C_DD1Du64;
     let mut scratch = Vec::new();
     for node in graph.nodes() {

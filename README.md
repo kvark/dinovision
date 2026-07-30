@@ -16,13 +16,31 @@ a connected headset.** Nothing is displayed yet.
 | `src/dinov3.rs` | The encoder as a meganeura graph, plus config and RoPE tables |
 | `src/preprocess.rs` | Image → patch tensor, in the order the folded patch-embedding matmul needs |
 | `src/weights.rs` | Binding a HuggingFace checkpoint to graph parameters |
+| `src/pca.rs` | Features → RGB: on-device PCA fit, folded into the graph as one matmul |
+| `src/inference.rs` | The worker thread that owns the session and publishes feature grids |
+| `src/render.rs` | Full-screen view of the coloured grid |
+| `src/source.rs` | Where frames come from; the seam the camera slots into |
 | `src/bench.rs` | Throughput measurement, shared by desktop and device |
+| `examples/preview.rs` | Runs the whole pipeline on desktop and writes a PNG |
 | `examples/bench.rs` | Desktop benchmark runner |
 | `examples/verify.rs` | Numerics comparison against the HuggingFace reference |
-| `android/` | The on-device benchmark APK |
+| `android/` | The headless benchmark APK |
+| `android-xr/` | The XR application |
 | `tools/dump_reference.py` | Produces the reference dump `verify` consumes |
 
 ## Running
+
+Run the whole pipeline on desktop and look at the result — inference
+worker, PCA fit, colour projection, everything but OpenXR:
+
+```sh
+cargo run --release --example preview -- preview.png [model.safetensors]
+```
+
+Without a checkpoint it uses synthetic weights. The colours are then
+meaningless, but the *structure* is not: a ViT with random weights still
+preserves patch identity, so the scene's layout must still show through. If
+it comes out scrambled, patch extraction or token ordering is broken.
 
 Desktop benchmark:
 
@@ -39,13 +57,27 @@ python tools/dump_reference.py --out ref/
 cargo run --release --example verify -- ref/
 ```
 
-On-device benchmark. Needs `cargo-apk`, the `aarch64-linux-android` target,
-and `ANDROID_HOME` / `ANDROID_NDK_HOME` set:
+On device. Needs `cargo-apk`, the `aarch64-linux-android` target, and
+`ANDROID_HOME` / `ANDROID_NDK_HOME` set. The headless benchmark:
 
 ```sh
 cargo apk run --manifest-path android/Cargo.toml --release --no-logcat
 adb logcat -v time | grep -E "dinovision|RustStdoutStderr"
 ```
+
+The XR application:
+
+```sh
+# Optional: real weights, and a writable directory for the plan cache.
+adb shell mkdir -p /data/local/tmp/dinovision
+adb push ref/model.safetensors /data/local/tmp/dinovision/
+
+cargo apk run --manifest-path android-xr/Cargo.toml --release --no-logcat
+adb logcat -v time | grep -E "dinovision|RustStdoutStderr"
+```
+
+It falls back to synthetic weights if the checkpoint is absent, and logs
+render and inference rates separately every five seconds.
 
 ## Architecture notes
 
@@ -61,6 +93,44 @@ This is why the root `Cargo.toml` pins the *exact* blade-graphics revision
 meganeura depends on. Two resolved copies of the crate would make the
 `Arc<Context>` types incompatible, and the error would be a confusing type
 mismatch rather than anything about versions. **Bump both together.**
+
+### Threading, and the constraint that shapes it
+
+The renderer runs free at the headset's refresh rate, always drawing the
+most recent completed grid; inference runs on a worker thread and lands
+whenever it lands. Locking the display to a 40–60 ms encoder would be
+uncomfortable at best.
+
+`blade_graphics::Context` is `Send + Sync`, so an `Arc<Context>` can be
+shared. `meganeura::Session` is **not** `Send` — it owns a `CommandEncoder`
+holding raw Vulkan handles — so the worker receives the context and builds
+its session *in place* rather than being handed one. `tests/threading.rs`
+pins this down.
+
+What threading does not fix: both threads submit to the same Vulkan queue,
+and a long compute submission can still delay the render submission behind
+it. Threading decouples CPU orchestration, not GPU occupancy. If that shows
+up as dropped frames on device, the fix is splitting the plan across frames,
+which needs meganeura to grow partial execution — `step()` currently submits
+every dispatch in one go.
+
+### Features to pixels
+
+The first display mode is the classic DINO visualization: project patch
+features onto their top three principal components and read those off as
+RGB. No trained decoder, one `[hidden, 3]` matmul, and semantically
+meaningful — patches of the same object land on the same colour.
+
+The basis is fitted **on device** from a captured frame rather than shipped
+as an asset, because feature statistics depend on what the camera is looking
+at. It is folded into the graph as a parameter, so the per-frame readback is
+`tokens × 3` floats (~3 KB) instead of `tokens × 384` (~300 KB), and
+refitting is a `set_parameter` call rather than a graph rebuild.
+
+One case worth knowing about: when a component carries almost no variance —
+a blank wall — normalizing it to full range would amplify numerical noise
+into a psychedelic channel. Such components are mapped to flat mid-grey
+instead.
 
 ### Why the graph is hand-built
 
@@ -162,12 +232,13 @@ Camera2 NDK headers at API 34.
 ## Roadmap
 
 1. ~~Unblock the Android build~~ · ~~build the encoder graph~~ · ~~bench APK~~
-2. Measure on device; settle input resolution and inference rate
-3. Verify numerics against the reference, then fuse RoPE
-4. Feature → RGB: PCA false-colour first (a precomputed 384×3 projection,
-   the iconic DINO colour map, no training), a trained conv decoder after
-5. XR loop: shared context, async inference, reprojection
-6. Passthrough camera (Quest 3/3S, Horizon OS v74+, 1280×960 YUV420 at
-   60 Hz, `horizonos.permission.HEADSET_CAMERA`). For a POC the runtime
-   permission prompt can be skipped with
+2. ~~PCA colouring~~ · ~~XR loop with async inference~~ — skeleton runs
+   end to end on desktop; untested on device
+3. Measure on device; settle input resolution and inference rate
+4. Verify numerics against the reference, then fuse RoPE
+5. Passthrough camera (Quest 3/3S, Horizon OS v74+, 1280×960 YUV420 at
+   60 Hz, `horizonos.permission.HEADSET_CAMERA`). Drops in as a
+   `source::FrameSource`; for a POC the runtime permission prompt can be
+   skipped with
    `adb shell pm grant <pkg> horizonos.permission.HEADSET_CAMERA`.
+6. A trained conv decoder for a true RGB roundtrip, replacing PCA colour

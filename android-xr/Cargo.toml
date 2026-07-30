@@ -1,0 +1,57 @@
+[package]
+name = "dinovision-xr"
+version = "0.1.0"
+publish = false
+edition = "2024"
+
+[lib]
+name = "dinovision_xr"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+dinovision = { path = ".." }
+blade-graphics = { version = "0.8.4", git = "https://github.com/kvark/blade", rev = "ba0fb5a6f2b5462c3e5796f8ce06b3b3d580adac" }
+openxr = "0.19"
+android-activity = { version = "0.6", features = ["native-activity"] }
+android_logger = "0.14"
+ndk-glue = "0.7"
+log = "0.4"
+
+[package.metadata.android]
+build_targets = ["aarch64-linux-android"]
+# libopenxr_loader.so lives here; blade's examples ship the same set.
+runtime_libs = "../../blade/examples-android/libs"
+label = "DinoVision"
+
+[package.metadata.android.sdk]
+min_sdk_version = 30
+target_sdk_version = 30
+
+[package.metadata.android.signing.release]
+path = "../../blade/examples-android/keystore/debug.keystore"
+keystore_password = "android"
+key_alias = "androiddebugkey"
+key_password = "android"
+
+[package.metadata.android.application]
+label = "DinoVision"
+
+[[package.metadata.android.application.meta_data]]
+name = "com.oculus.vr.focusaware"
+value = "true"
+
+[package.metadata.android.application.activity]
+label = "DinoVision"
+theme = "@android:style/Theme.Black.NoTitleBar.Fullscreen"
+config_changes = "density|keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|uiMode"
+launch_mode = "singleTask"
+orientation = "landscape"
+resizeable_activity = false
+
+[[package.metadata.android.application.activity.intent_filter]]
+actions = ["android.intent.action.MAIN"]
+categories = [
+    "com.oculus.intent.category.VR",
+    "android.intent.category.LAUNCHER",
+]

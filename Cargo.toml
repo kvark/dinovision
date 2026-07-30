@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace]
-members = ["android"]
+members = ["android", "android-xr"]
 
 [dependencies]
 # Pinned to the exact blade-graphics revision meganeura depends on. Both
@@ -14,11 +14,13 @@ members = ["android"]
 blade-graphics = { version = "0.8.4", git = "https://github.com/kvark/blade", rev = "ba0fb5a6f2b5462c3e5796f8ce06b3b3d580adac" }
 meganeura = { version = "0.2", default-features = false }
 bytemuck = { version = "1", features = ["derive"] }
+blade-macros = "0.3"
 half = "2"
 log = "0.4"
 
 [dev-dependencies]
 env_logger = "0.11"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 [features]
 default = []
@@ -40,3 +42,7 @@ path = "examples/verify.rs"
 # tokenizers moved to dev-dependencies) is not upstream yet.
 [patch.crates-io]
 meganeura = { path = "../meganeura" }
+
+[[example]]
+name = "preview"
+path = "examples/preview.rs"
