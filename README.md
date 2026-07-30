@@ -223,6 +223,30 @@ a deep dependent chain over several steps and requires chunked output to
 match the single-submission result **exactly**, at 2, 3, 5, and 16 chunks.
 It costs about 6% when nothing else shares the queue.
 
+### The roundtrip
+
+`src/decoder.rs` reconstructs RGB from patch features — the thing the
+project is named for. A plain convolutional upsampler, four ×2 stages from
+`[384, 14, 14]` to `[3, 224, 224]`, about 1.3M parameters and ~0.9 GMAC, so
+roughly a fifth of the encoder. No skip connections and nothing clever on
+purpose: the question is what the *features* carry, and a decoder with its
+own path to the input would answer a different one.
+
+```sh
+cargo run --release --example train_decoder -- <image-dir> <model.safetensors> [steps] [images]
+cargo run --release --features capture --example viewer -- model.safetensors decoder.bin
+```
+
+Training precomputes features once per image rather than re-encoding every
+step — the encoder is frozen, so running it in the loop would cost ~30× the
+decoder's forward pass for no gradient — and caches targets as u8, because
+as f32 they are 900 KB an image and a few thousand no longer fit in RAM.
+
+Expect softness. 14×14×384 is only about 2× the raw pixel count, and DINOv3
+features are trained for semantic invariance, which means colour and texture
+detail are discarded *by design*. Layout and dominant colour come back well;
+fine detail does not. That is the result, not a defect in the decoder.
+
 ### Features to pixels
 
 The first display mode is the classic DINO visualization: project patch
@@ -334,6 +358,34 @@ matmul reads `array<f16>` and converts to f32, so it saves bandwidth, and
 bandwidth is not the constraint — 86 MB of weights per frame at ~50 GB/s is
 about 2 ms of a 140 ms frame. Real gains need f16 *arithmetic*, which
 Adreno runs at double rate but which the scalar matmul path does not do.
+
+### Making the encoder cheaper
+
+ViT-S/16 is already the smallest DINOv3 — the family only goes up from
+there, and ConvNeXt-tiny is *larger* at 29M — so a cheaper encoder means
+fewer layers or fewer tokens. The two knobs behave nothing alike:
+
+| variant | Quest 3S | speedup | efficiency |
+|---|---:|---:|---:|
+| @224, 12 layers | 139.7 ms | 1.00× | 67 GFLOP/s |
+| @224, **6 layers** | **72.8 ms** | **1.92×** | 65 GFLOP/s |
+| @224, **3 layers** | **37.9 ms** | **3.69×** | 64 GFLOP/s |
+| @160, 12 layers | 124.8 ms | 1.12× | 38 GFLOP/s |
+| @128, 12 layers | 114.6 ms | 1.22× | 27 GFLOP/s |
+
+**Truncating layers scales almost linearly; dropping resolution barely
+helps.** 128² has a third of the tokens and is only 1.22× faster, because
+the matmuls get too small to fill the device — efficiency falls from 67 to
+27 GFLOP/s — and all 376 dispatches are paid regardless of how much work
+each carries. `Config::with_layers` is therefore the lever, and 3 layers at
+37.9 ms is 26 Hz.
+
+There is reason to think truncation is not even a quality trade *for this
+project*: the later layers are where DINO builds semantic invariance, which
+is exactly where colour and texture are discarded, so an earlier layer
+should retain more of what an RGB decoder needs. Cheaper and better, if it
+holds. The decoder has to be retrained per depth — features from layer 6 are
+not features from layer 12.
 
 Session build is **0.3 s on device with the cache off**, so the plan cache
 is not needed for startup after all. Graph optimization and WGSL→SPIR-V for
