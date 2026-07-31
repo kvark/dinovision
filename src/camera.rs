@@ -24,8 +24,14 @@
 #![cfg(target_os = "android")]
 
 use std::ffi::{c_char, c_int, c_void};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::source::FrameSource;
+
+/// How long to wait between reopen attempts. The camera stays disabled for
+/// as long as the headset is off, so retrying hard would just spin.
+const REOPEN_INTERVAL: Duration = Duration::from_secs(1);
 
 // --- Opaque handles -------------------------------------------------------
 
@@ -213,11 +219,28 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
+/// Set from the device callbacks, cleared when the camera is reopened.
+///
+/// A process-global rather than a per-camera flag because the callbacks
+/// take a raw context pointer and this app only ever opens one camera;
+/// threading an `Arc` through the FFI to support a second would be
+/// ceremony for a case that does not exist.
+static DEVICE_ERROR: AtomicBool = AtomicBool::new(false);
+
 extern "C" fn on_disconnected(_ctx: *mut c_void, _d: *mut ACameraDevice) {
     log::warn!("camera disconnected");
+    DEVICE_ERROR.store(true, Ordering::Release);
 }
+
 extern "C" fn on_error(_ctx: *mut c_void, _d: *mut ACameraDevice, err: c_int) {
-    log::error!("camera error {err}");
+    // Code 3 is ERROR_CAMERA_DISABLED, which Horizon OS raises whenever the
+    // headset comes off. It is routine rather than exceptional here, so the
+    // camera reopens instead of the view freezing on its last frame.
+    log::warn!(
+        "camera device error {err}{}",
+        if err == 3 { " (disabled — headset removed?)" } else { "" }
+    );
+    DEVICE_ERROR.store(true, Ordering::Release);
 }
 extern "C" fn on_session(_ctx: *mut c_void, _s: *mut ACameraCaptureSession) {}
 
@@ -250,6 +273,10 @@ pub struct PassthroughCamera {
     size: usize,
     buf: Vec<u8>,
     have_frame: bool,
+    /// Kept so the camera can be reopened after the device errors.
+    eye: Eye,
+    capture: (i32, i32),
+    last_reopen: Instant,
 }
 
 // The handles are only touched from the thread that owns the struct; the
@@ -401,6 +428,9 @@ impl PassthroughCamera {
                 // is visibly "no data" rather than black.
                 buf: vec![128; size * size * 3],
                 have_frame: false,
+                eye,
+                capture,
+                last_reopen: Instant::now(),
             })
         }
     }
@@ -597,6 +627,28 @@ impl FrameSource for PassthroughCamera {
     }
 
     fn next_frame(&mut self) -> Option<&[u8]> {
+        // Taking the headset off disables the camera, which is a normal
+        // thing to do rather than a fatal one. Reopen instead of freezing
+        // on the last frame forever.
+        if DEVICE_ERROR.load(Ordering::Acquire)
+            && self.last_reopen.elapsed() >= REOPEN_INTERVAL
+        {
+            self.last_reopen = Instant::now();
+            match Self::new(self.size, self.eye, self.capture) {
+                Ok(mut fresh) => {
+                    // Carry the last good frame across so the view does not
+                    // flash grey on every reopen.
+                    std::mem::swap(&mut fresh.buf, &mut self.buf);
+                    fresh.have_frame = self.have_frame;
+                    DEVICE_ERROR.store(false, Ordering::Release);
+                    // Dropping the old value closes the previous handles.
+                    *self = fresh;
+                    log::info!("camera reopened");
+                }
+                Err(e) => log::warn!("camera reopen failed: {e}"),
+            }
+        }
+
         // A frame may not have arrived since the last call; showing the
         // previous one beats stalling the pipeline.
         self.pump();
