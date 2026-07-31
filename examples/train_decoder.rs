@@ -204,7 +204,12 @@ fn main() {
     let feat_in = g.input("feat", &[BATCH * feat_len]);
     let recon = decoder::build_decoder(&mut g, &config, feat_in, BATCH);
     let target_in = g.input("target", &[BATCH * img_len]);
-    let loss = g.mse_loss(recon, target_in);
+    // L1 rather than MSE. Squared error optimises the conditional mean, so
+    // wherever a feature is ambiguous the decoder hedges by averaging every
+    // possibility, which is blur by construction. L1 optimises the median
+    // and commits to one answer, usually looking markedly sharper at the
+    // same PSNR.
+    let loss = g.l1_loss(recon, target_in);
     g.set_outputs(vec![loss, recon]);
 
     let (mut session, _) = meganeura::train::build(&g, SessionConfig {
@@ -250,8 +255,7 @@ fn main() {
         if step % 100 == 0 || step == steps - 1 {
             let mse = session.read_loss();
             log::info!(
-                "step {step:>5}  mse {mse:.5}  psnr {:.2} dB  ({:.0}s)",
-                if mse > 0.0 { -10.0 * mse.log10() } else { 99.0 },
+                "step {step:>5}  L1 {mse:.5}  ({:.0}s)",
                 train_start.elapsed().as_secs_f64()
             );
         }

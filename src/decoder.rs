@@ -45,8 +45,9 @@ pub fn parameter_count(config: &Config) -> usize {
     let mut total = 0;
     let mut in_c = config.hidden_size;
     for &out_c in &STAGES {
-        total += out_c * in_c * 9 + out_c; // conv + bias
-        total += out_c * 2; // group norm weight + bias
+        // Two convolutions per stage, each with bias and a group norm.
+        total += out_c * in_c * 9 + out_c + out_c * 2;
+        total += out_c * out_c * 9 + out_c + out_c * 2;
         in_c = out_c;
     }
     total += 3 * in_c * 9 + 3; // final projection to RGB
@@ -99,6 +100,13 @@ pub fn build_decoder(g: &mut Graph, config: &Config, features: NodeId, batch: us
 
     for (i, &out_c) in STAGES.iter().enumerate() {
         x = block(g, x, &format!("dec.{i}"), batch, in_c, out_c, hw);
+        // A second convolution at the same resolution. The decoder's input
+        // is piecewise constant — one feature vector per 16×16 patch — so
+        // the seams between patches are only hidden if the receptive field
+        // is wide enough to mix across them. One 3×3 per scale is not: it
+        // reaches a single neighbouring cell, and the patch grid stays
+        // visible as tiling in the output.
+        x = block(g, x, &format!("dec.{i}b"), batch, out_c, out_c, hw);
         x = g.upsample_2x(x, batch as u32, out_c as u32, hw as u32, hw as u32);
         hw *= 2;
         in_c = out_c;
@@ -266,7 +274,7 @@ mod tests {
     fn parameter_count_is_modest() {
         let n = parameter_count(&Config::vits16());
         assert!(
-            (1_000_000..2_000_000).contains(&n),
+            (1_000_000..4_000_000).contains(&n),
             "unexpected decoder size: {n}"
         );
     }
