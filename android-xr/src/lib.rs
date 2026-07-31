@@ -75,17 +75,18 @@ const RAW_CAMERA_PATH: &str = "/data/local/tmp/dinovision/raw_camera";
 /// 0.35 settles within a few frames while killing most of the jitter.
 const SMOOTHING: f32 = 0.35;
 
-/// Half-angle the camera image spans, in degrees, tunable without a
+/// Vertical half-angle of the camera image, in degrees, tunable without a
 /// rebuild so it can be dialled against real passthrough:
 ///
 /// ```text
 /// adb shell "echo 40 > /data/local/tmp/dinovision/camera_half_fov_deg"
 /// ```
 ///
-/// The sensor is 1280x960 and gets centre-cropped square, so what reaches
-/// the display spans the camera's *vertical* field. Meta does not publish
-/// the number and it is not in the standard metadata, hence a knob rather
-/// than a constant.
+/// The full frame is resampled rather than cropped, so the horizontal
+/// extent follows from the sensor aspect: for a rectilinear lens the
+/// tangents scale with the sensor dimensions, so `tan(hfov/2) = (w/h) *
+/// tan(vfov/2)`. Meta does not publish the figure and it is not in the
+/// standard metadata, hence a knob rather than a guess baked in.
 const HALF_FOV_PATH: &str = "/data/local/tmp/dinovision/camera_half_fov_deg";
 const DEFAULT_HALF_FOV_DEG: f32 = 40.0;
 
@@ -173,7 +174,8 @@ struct App {
     /// Bypass inference and show the camera frame. See [`RAW_CAMERA_PATH`].
     raw_camera: bool,
     raw_scratch: Vec<f32>,
-    camera_half_fov: f32,
+    /// Tangent of the image half-angle, per axis. See [`HALF_FOV_PATH`].
+    camera_half_tan: [f32; 2],
     /// Exponentially smoothed view, damping per-frame feature jitter.
     smoothed: Vec<f32>,
 }
@@ -274,7 +276,11 @@ impl App {
             camera_active: true,
             raw_camera,
             raw_scratch: Vec::new(),
-            camera_half_fov: read_half_fov(),
+            camera_half_tan: {
+                let v = read_half_fov().tan();
+                let aspect = CAPTURE_SIZE.0 as f32 / CAPTURE_SIZE.1 as f32;
+                [v * aspect, v]
+            },
             smoothed: Vec::new(),
         }
     }
@@ -382,7 +388,7 @@ impl App {
             self.view.set_transform(
                 context,
                 eye as usize,
-                dinovision::render::EyeTransform::for_eye(fov, self.camera_half_fov),
+                dinovision::render::EyeTransform::for_eye(fov, self.camera_half_tan),
             );
 
             let mut pass = encoder.render("eye", gpu::RenderTargetSet {

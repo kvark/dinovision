@@ -667,8 +667,16 @@ struct YuvPlanes {
     v_pix: usize,
 }
 
-/// Centre-crop YUV420 to a square, downscale, and convert to RGB in one
-/// pass over the destination.
+/// Resample the *whole* YUV420 frame into a square RGB buffer.
+///
+/// Deliberately not a centre crop. The encoder needs a square, but cropping
+/// 1280×960 to 960×960 throws away a quarter of the horizontal field of
+/// view, and the point of this app is to show what the camera saw. Squashing
+/// the full frame instead keeps all of it; the aspect is restored at display
+/// time by drawing the quad at the camera's real 4:3 shape, so nothing ends
+/// up stretched on screen. DINO sees a horizontally compressed image, which
+/// costs a little feature quality and is a far better trade than losing the
+/// periphery.
 ///
 /// Box-averages luma over each destination pixel's source footprint —
 /// point-sampling 960 down to 224 aliases badly enough to change what the
@@ -685,16 +693,12 @@ unsafe fn yuv420_to_square_rgb(
     size: usize,
     out: &mut [u8],
 ) {
-    let side = width.min(height);
-    let x0 = (width - side) / 2;
-    let y0 = (height - side) / 2;
-
     for oy in 0..size {
-        let sy0 = y0 + oy * side / size;
-        let sy1 = (y0 + (oy + 1) * side / size).max(sy0 + 1).min(height);
+        let sy0 = oy * height / size;
+        let sy1 = ((oy + 1) * height / size).max(sy0 + 1).min(height);
         for ox in 0..size {
-            let sx0 = x0 + ox * side / size;
-            let sx1 = (x0 + (ox + 1) * side / size).max(sx0 + 1).min(width);
+            let sx0 = ox * width / size;
+            let sx1 = ((ox + 1) * width / size).max(sx0 + 1).min(width);
 
             let mut acc = 0u32;
             let mut n = 0u32;

@@ -41,25 +41,33 @@ impl EyeTransform {
         offset: [0.0, 0.0],
     };
 
-    /// Place an image spanning `half_fov` radians into an eye whose frustum
-    /// is `[left, right, up, down]` radians, as OpenXR reports it.
+    /// Place an image into an eye whose frustum is `[left, right, up, down]`
+    /// radians, as OpenXR reports it.
+    ///
+    /// `half_tan` is the tangent of the image's half-angle on each axis.
+    /// Separate axes matter: the camera frame is squashed into a square for
+    /// the encoder, and giving x and y their true angular extents here is
+    /// what unsquashes it, so the view keeps the camera's full field
+    /// without looking stretched.
     ///
     /// A ray at angle θ from the view axis lands at clip
     /// `(2·tanθ − (tanR + tanL)) / (tanR − tanL)`, so the quad's ±1 edges
-    /// map to a scale of `2·tan(half_fov) / (tanR − tanL)` about an offset
-    /// of `−(tanR + tanL) / (tanR − tanL)`.
+    /// map to a scale of `2·half_tan / (tanR − tanL)` about an offset of
+    /// `−(tanR + tanL) / (tanR − tanL)`.
     ///
     /// Headset frusta are asymmetric and differ between eyes, which is why
     /// the offset is not zero and not shared: dropping it is what leaves the
     /// two views unfusable.
-    pub fn for_eye(fov: [f32; 4], half_fov: f32) -> Self {
+    pub fn for_eye(fov: [f32; 4], half_tan: [f32; 2]) -> Self {
         let [left, right, up, down] = fov;
         let (tan_l, tan_r) = (left.tan(), right.tan());
         let (tan_u, tan_d) = (up.tan(), down.tan());
         let (span_x, span_y) = (tan_r - tan_l, tan_u - tan_d);
-        let half = half_fov.tan();
         Self {
-            scale: [2.0 * half / span_x, 2.0 * half / span_y],
+            scale: [
+                2.0 * half_tan[0] / span_x,
+                2.0 * half_tan[1] / span_y,
+            ],
             offset: [-(tan_r + tan_l) / span_x, -(tan_u + tan_d) / span_y],
         }
     }
