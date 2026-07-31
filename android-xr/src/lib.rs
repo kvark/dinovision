@@ -39,6 +39,20 @@ const MAX_EYES: usize = 2;
 /// bring-up, a path outside the APK avoids a rebuild per weight change.
 const WEIGHTS_PATH: &str = "/data/local/tmp/dinovision/model.safetensors";
 
+/// Trained RGB decoder. When present the app shows a real reconstruction
+/// instead of the PCA colouring — the roundtrip the project is for.
+const DECODER_PATH: &str = "/data/local/tmp/dinovision/decoder.bin";
+
+/// Encoder depth used with the decoder.
+///
+/// Measured: against a 3-layer encoder the decoder reconstructs at 20.94 dB
+/// versus 19.82 dB against the full 12, and the encoder runs 3.69× faster
+/// (37.9 ms against 139.7 ms on this device). The deep layers build semantic
+/// invariance by discarding colour and texture, which is exactly what a
+/// reconstruction needs back. The decoder weights are trained for this depth
+/// and are not valid at any other.
+const RECONSTRUCTION_LAYERS: usize = 3;
+
 /// Minimum gap between inference submissions, in milliseconds, read from a
 /// pushed file so it can be changed without rebuilding:
 ///
@@ -117,7 +131,20 @@ impl App {
         let surface = context
             .create_xr_surface()
             .expect("unable to create XR surface");
-        let view = GridView::new(context, surface.format(), config.grid());
+
+        // A trained decoder turns this into the actual roundtrip, at a
+        // shallower and much cheaper encoder depth.
+        let decoder_path = std::path::PathBuf::from(DECODER_PATH);
+        let (config, display, view_grid) = if decoder_path.exists() {
+            info!("reconstructing with {}", decoder_path.display());
+            let config = config.with_layers(RECONSTRUCTION_LAYERS);
+            let grid = config.image_size;
+            (config, inference::Display::Reconstruction(decoder_path), grid)
+        } else {
+            let grid = config.grid();
+            (config, inference::Display::PcaColour, grid)
+        };
+        let view = GridView::new(context, surface.format(), view_grid);
 
         // Real weights if they have been pushed, synthetic otherwise, so
         // the render path can be brought up before the checkpoint is on
@@ -144,7 +171,7 @@ impl App {
             weights,
             cache_dir_exists.then_some(cache_path),
             read_chunks(),
-            dinovision::inference::Display::PcaColour,
+            display,
         );
 
         Self {
