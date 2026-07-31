@@ -58,6 +58,23 @@ const DECODER_PATH: &str = "/data/local/tmp/dinovision/decoder.bin";
 /// and are not valid at any other.
 const RECONSTRUCTION_LAYERS: usize = 3;
 
+/// Which passthrough camera to read, and at what sensor resolution.
+const CAMERA_EYE: dinovision::camera::Eye = dinovision::camera::Eye::Left;
+const CAPTURE_SIZE: (i32, i32) = (1280, 960);
+
+/// Show the camera frame directly instead of the DINO roundtrip, for
+/// checking geometry independently of the model:
+///
+/// ```text
+/// adb shell touch /data/local/tmp/dinovision/raw_camera
+/// ```
+const RAW_CAMERA_PATH: &str = "/data/local/tmp/dinovision/raw_camera";
+
+/// How far each new result moves the displayed image. 1.0 shows the raw
+/// result and flickers; lower is steadier but lags. At ~12 Hz inference,
+/// 0.35 settles within a few frames while killing most of the jitter.
+const SMOOTHING: f32 = 0.35;
+
 /// Minimum gap between inference submissions, in milliseconds, read from a
 /// pushed file so it can be changed without rebuilding:
 ///
@@ -129,6 +146,12 @@ struct App {
     /// Minimum gap between inference submissions. See [`INTERVAL_PATH`].
     interval: Duration,
     last_submit: Instant,
+    camera_active: bool,
+    /// Bypass inference and show the camera frame. See [`RAW_CAMERA_PATH`].
+    raw_camera: bool,
+    raw_scratch: Vec<f32>,
+    /// Exponentially smoothed view, damping per-frame feature jitter.
+    smoothed: Vec<f32>,
 }
 
 impl App {
@@ -148,6 +171,17 @@ impl App {
         } else {
             let grid = config.grid();
             (config, inference::Display::PcaColour, grid)
+        };
+        // Raw camera frames are full resolution regardless of what the
+        // model would have produced.
+        let raw_camera = std::path::Path::new(RAW_CAMERA_PATH).exists();
+        if raw_camera {
+            info!("raw camera mode — inference bypassed");
+        }
+        let view_grid = if raw_camera {
+            config.image_size
+        } else {
+            view_grid
         };
         let view = GridView::new(context, surface.format(), view_grid);
 
@@ -184,8 +218,8 @@ impl App {
         // degrade to something visible rather than a black screen.
         let source: Box<dyn FrameSource> = match dinovision::camera::PassthroughCamera::new(
             config.image_size,
-            dinovision::camera::Eye::Left,
-            (1280, 960),
+            CAMERA_EYE,
+            CAPTURE_SIZE,
         ) {
             Ok(camera) => {
                 info!("passthrough camera open");
@@ -213,6 +247,41 @@ impl App {
             inference_count: 0,
             interval: read_interval(),
             last_submit: Instant::now(),
+            camera_active: true,
+            raw_camera,
+            raw_scratch: Vec::new(),
+            smoothed: Vec::new(),
+        }
+    }
+
+    /// Acquire or release the camera as focus comes and goes.
+    ///
+    /// Android hands the camera to the foreground app and takes it back
+    /// otherwise; holding it while backgrounded is what produced
+    /// `ACameraDevice` error 3. Releasing on the way out also means the
+    /// headset camera stops streaming to an app the wearer has navigated
+    /// away from, which is the behaviour anyone would expect of it.
+    fn set_camera_active(&mut self, active: bool) {
+        if active == self.camera_active {
+            return;
+        }
+        self.camera_active = active;
+        if active {
+            match dinovision::camera::PassthroughCamera::new(
+                self.config.image_size,
+                CAMERA_EYE,
+                CAPTURE_SIZE,
+            ) {
+                Ok(camera) => {
+                    info!("camera reacquired on focus");
+                    self.source = Box::new(camera);
+                }
+                Err(e) => warn!("could not reacquire the camera: {e}"),
+            }
+        } else {
+            // Dropping the camera closes the device and stops the stream.
+            info!("releasing the camera on focus loss");
+            self.source = Box::new(TestPattern::new(self.config.image_size));
         }
     }
 
@@ -230,14 +299,40 @@ impl App {
             }
         }
 
-        // Pick up a completed result, if there is a new one.
-        let generation = self.worker.generation();
-        if generation != self.last_shown
-            && let Some(grid) = self.worker.latest()
-        {
-            self.view.upload(context, grid.patch_rgb());
-            self.last_shown = generation;
-            self.inference_count += 1;
+        if self.raw_camera {
+            // Straight to the display, no model in the way. The point is to
+            // judge geometry — field of view, framing, orientation —
+            // separately from anything the network does to it.
+            if let Some(rgb) = self.source.next_frame() {
+                self.raw_scratch.clear();
+                self.raw_scratch
+                    .extend(rgb.iter().map(|&b| b as f32 / 255.0));
+                self.view.upload(context, &self.raw_scratch);
+            }
+        } else {
+            // Pick up a completed result, if there is a new one.
+            let generation = self.worker.generation();
+            if generation != self.last_shown
+                && let Some(grid) = self.worker.latest()
+            {
+                // Blend towards the new frame rather than snapping to it.
+                // DINO features are sensitive enough that sensor noise and
+                // auto-exposure make individual patches jump between
+                // consecutive frames, which reads as constant flickering
+                // even with the head still. Averaging costs one frame of
+                // latency at ~12 Hz and removes most of it.
+                let new = grid.patch_rgb();
+                if self.smoothed.len() != new.len() {
+                    self.smoothed = new.to_vec();
+                } else {
+                    for (s, &n) in self.smoothed.iter_mut().zip(new) {
+                        *s += (n - *s) * SMOOTHING;
+                    }
+                }
+                self.view.upload(context, &self.smoothed);
+                self.last_shown = generation;
+                self.inference_count += 1;
+            }
         }
 
         let Some(frame) = self.surface.acquire_frame(context) else {
@@ -399,6 +494,23 @@ pub fn main() {
                             context.xr_session().unwrap().end().unwrap();
                             if let Some(app) = app.take() {
                                 app.destroy(&context);
+                            }
+                        }
+                        // Release the camera the moment we stop being the
+                        // focused app. Android revokes it from background
+                        // apps anyway — that is what error code 3 was — and
+                        // holding it is both rude to whatever wants it next
+                        // and a privacy question, since a headset camera
+                        // should not keep streaming to an app the wearer has
+                        // navigated away from.
+                        xr::SessionState::VISIBLE | xr::SessionState::SYNCHRONIZED => {
+                            if let Some(app) = app.as_mut() {
+                                app.set_camera_active(false);
+                            }
+                        }
+                        xr::SessionState::FOCUSED => {
+                            if let Some(app) = app.as_mut() {
+                                app.set_camera_active(true);
                             }
                         }
                         xr::SessionState::EXITING | xr::SessionState::LOSS_PENDING => break 'main,
