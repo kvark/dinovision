@@ -380,12 +380,24 @@ the matmuls get too small to fill the device — efficiency falls from 67 to
 each carries. `Config::with_layers` is therefore the lever, and 3 layers at
 37.9 ms is 26 Hz.
 
-There is reason to think truncation is not even a quality trade *for this
-project*: the later layers are where DINO builds semantic invariance, which
-is exactly where colour and texture are discarded, so an earlier layer
-should retain more of what an RGB decoder needs. Cheaper and better, if it
-holds. The decoder has to be retrained per depth — features from layer 6 are
-not features from layer 12.
+**For reconstruction, truncation is not a trade at all — it is a free
+lunch.** Training the same decoder against a 3-layer encoder gives a
+*better* reconstruction than against the full 12:
+
+| encoder depth | reconstruction | Quest 3S |
+|---|---:|---:|
+| 12 layers | 19.82 dB | 139.7 ms |
+| **3 layers** | **20.94 dB** | **37.9 ms** |
+
+Better by 1.1 dB and 3.69× faster. The later layers are where DINO builds
+semantic invariance, and that is precisely where colour and texture get
+discarded — so for putting pixels back, the deep layers were destroying
+information the decoder needed.
+
+This cuts the other way for PCA colouring, which wants the semantics the
+deep layers add. Depth is a display-mode choice, not a global one. The
+decoder must be retrained per depth: features from layer 3 are not features
+from layer 12.
 
 Session build is **0.3 s on device with the cache off**, so the plan cache
 is not needed for startup after all. Graph optimization and WGSL→SPIR-V for
