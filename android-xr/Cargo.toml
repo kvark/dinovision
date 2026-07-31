@@ -25,8 +25,10 @@ runtime_libs = "../../blade/examples-android/libs"
 label = "DinoVision"
 
 [package.metadata.android.sdk]
-min_sdk_version = 30
-target_sdk_version = 30
+# 34 is what Meta requires for the Passthrough Camera API, and NDK r27 is
+# what has `ACameraManager_getTagFromName` for finding their vendor tags.
+min_sdk_version = 34
+target_sdk_version = 34
 
 [package.metadata.android.signing.release]
 path = "../../blade/examples-android/keystore/debug.keystore"
@@ -44,6 +46,19 @@ required = false
 
 [[package.metadata.android.uses_permission]]
 name = "com.oculus.permission.HAND_TRACKING"
+
+# Passthrough camera. Declaring these is necessary but not sufficient —
+# HEADSET_CAMERA is a runtime permission, so it also has to be granted:
+#   adb shell pm grant rust.dinovision_xr horizonos.permission.HEADSET_CAMERA
+[[package.metadata.android.uses_permission]]
+name = "horizonos.permission.HEADSET_CAMERA"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.CAMERA"
+
+[[package.metadata.android.uses_feature]]
+name = "android.hardware.camera2.any"
+required = false
 
 [package.metadata.android.application]
 label = "DinoVision"

@@ -11,10 +11,15 @@
 //! adb logcat -v time | grep -E "dinovision|RustStdoutStderr"
 //! ```
 //!
-//! Not yet wired: the passthrough camera. Frames come from
-//! `dinovision::source::TestPattern` so the whole path can be brought up
-//! and watched first — swapping in the camera is a change of
-//! `FrameSource`, not of this loop.
+//! Frames come from the passthrough camera when it opens, and from
+//! `dinovision::source::TestPattern` when it does not — a missing runtime
+//! permission or an older Horizon OS should degrade to something visible
+//! rather than a black screen. The camera needs a grant that the manifest
+//! alone does not provide:
+//!
+//! ```text
+//! adb shell pm grant rust.dinovision_xr horizonos.permission.HEADSET_CAMERA
+//! ```
 
 #![cfg(target_os = "android")]
 
@@ -115,7 +120,7 @@ struct App {
     surface: gpu::XrSurface,
     view: GridView,
     worker: Worker,
-    source: TestPattern,
+    source: Box<dyn FrameSource>,
     config: Config,
     last_shown: u64,
     frames: u64,
@@ -174,10 +179,32 @@ impl App {
             display,
         );
 
+        // The passthrough camera if it opens, the synthetic scene if not —
+        // a missing runtime permission or an older Horizon OS should
+        // degrade to something visible rather than a black screen.
+        let source: Box<dyn FrameSource> = match dinovision::camera::PassthroughCamera::new(
+            config.image_size,
+            dinovision::camera::Eye::Left,
+            (1280, 960),
+        ) {
+            Ok(camera) => {
+                info!("passthrough camera open");
+                Box::new(camera)
+            }
+            Err(e) => {
+                warn!(
+                    "passthrough camera unavailable ({e}); falling back to the test pattern. \
+                     Grant it with: adb shell pm grant rust.dinovision_xr \
+                     horizonos.permission.HEADSET_CAMERA"
+                );
+                Box::new(TestPattern::new(config.image_size))
+            }
+        };
+
         Self {
             surface,
             view,
-            source: TestPattern::new(config.image_size),
+            source,
             config,
             worker,
             last_shown: 0,

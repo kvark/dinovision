@@ -4,9 +4,9 @@
 # NDK 23.2.8568313 is what is installed locally; the passthrough-camera
 # phase will want r26+ (Camera2 NDK headers at API 34).
 [target.aarch64-linux-android]
-linker = "C:/Users/kvark/AppData/Local/Android/sdk/ndk/23.2.8568313/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android30-clang.cmd"
+linker = "C:/Users/kvark/AppData/Local/Android/sdk/ndk/27.0.12077973/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android34-clang.cmd"
 
 [env]
-ANDROID_NDK_ROOT = "C:/Users/kvark/AppData/Local/Android/sdk/ndk/23.2.8568313"
-CC_aarch64_linux_android = "C:/Users/kvark/AppData/Local/Android/sdk/ndk/23.2.8568313/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android30-clang.cmd"
-AR_aarch64_linux_android = "C:/Users/kvark/AppData/Local/Android/sdk/ndk/23.2.8568313/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-ar.exe"
+ANDROID_NDK_ROOT = "C:/Users/kvark/AppData/Local/Android/sdk/ndk/27.0.12077973"
+CC_aarch64_linux_android = "C:/Users/kvark/AppData/Local/Android/sdk/ndk/27.0.12077973/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android34-clang.cmd"
+AR_aarch64_linux_android = "C:/Users/kvark/AppData/Local/Android/sdk/ndk/27.0.12077973/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-ar.exe"
