@@ -58,8 +58,6 @@ const DECODER_PATH: &str = "/data/local/tmp/dinovision/decoder.bin";
 /// and are not valid at any other.
 const RECONSTRUCTION_LAYERS: usize = 3;
 
-/// Which passthrough camera to read, and at what sensor resolution.
-const CAMERA_EYE: dinovision::camera::Eye = dinovision::camera::Eye::Left;
 const CAPTURE_SIZE: (i32, i32) = (1280, 960);
 
 /// Show the camera frame directly instead of the DINO roundtrip, for
@@ -159,19 +157,34 @@ fn read_interval() -> Duration {
     Duration::from_millis(ms)
 }
 
+/// One eye's chain: its own camera, its own encode, its own image.
+///
+/// Kept entirely separate per eye because the experiment is whether the
+/// roundtrip survives stereo fusion. Sharing anything — one camera shown
+/// twice, or one encode reused — would answer a different and easier
+/// question.
+struct EyePipeline {
+    source: Box<dyn FrameSource>,
+    worker: Worker,
+    view: GridView,
+    /// Exponentially smoothed image, damping per-frame feature jitter.
+    smoothed: Vec<f32>,
+    last_shown: u64,
+    last_submit: Instant,
+    eye: dinovision::camera::Eye,
+}
+
 struct App {
     surface: gpu::XrSurface,
-    view: GridView,
-    worker: Worker,
-    source: Box<dyn FrameSource>,
+    /// One per eye when both cameras open, otherwise a single shared chain
+    /// drawn to both.
+    eyes: Vec<EyePipeline>,
     config: Config,
-    last_shown: u64,
     frames: u64,
     last_report: Instant,
     inference_count: u64,
     /// Minimum gap between inference submissions. See [`INTERVAL_PATH`].
     interval: Duration,
-    last_submit: Instant,
     camera_active: bool,
     /// Bypass inference and show the camera frame. See [`RAW_CAMERA_PATH`].
     raw_camera: bool,
@@ -179,8 +192,6 @@ struct App {
     /// Tangent of the image half-angle, per axis. See [`HALF_FOV_PATH`].
     camera_half_tan: Option<[f32; 2]>,
     logged_fov: bool,
-    /// Exponentially smoothed view, damping per-frame feature jitter.
-    smoothed: Vec<f32>,
 }
 
 impl App {
@@ -212,70 +223,91 @@ impl App {
         } else {
             view_grid
         };
-        let view = GridView::new(context, surface.format(), view_grid);
 
         // Real weights if they have been pushed, synthetic otherwise, so
         // the render path can be brought up before the checkpoint is on
         // the device.
         let weights_path = std::path::PathBuf::from(WEIGHTS_PATH);
-        let weights = if weights_path.exists() {
+        let have_weights = weights_path.exists();
+        if have_weights {
             info!("using weights from {}", weights_path.display());
-            Weights::SafeTensors(weights_path)
         } else {
             warn!(
                 "no weights at {WEIGHTS_PATH} — running synthetic; \
                  adb push the checkpoint there for real features"
             );
-            Weights::Synthetic
-        };
+        }
 
-        // Caching the compiled plan next to the weights turns a multi-second
-        // startup into a load on every run after the first.
-        let cache_path = std::path::PathBuf::from("/data/local/tmp/dinovision/plan.ron");
-        let cache_dir_exists = cache_path.parent().is_some_and(|d| d.exists());
-        let worker = inference::spawn(
-            Arc::clone(context),
-            config.clone(),
-            weights,
-            cache_dir_exists.then_some(cache_path),
-            read_chunks(),
-            display,
+        // One chain per eye if both cameras open. Two encodes cost twice the
+        // GPU, which is the price of the question being asked: whether a
+        // reconstructed world still fuses into a single stereo percept. A
+        // single camera shown to both eyes cannot answer it — that is
+        // monocular, and would look flat and offset no matter how good the
+        // reconstruction is.
+        let chunks = read_chunks();
+        let mut sources: Vec<(dinovision::camera::Eye, Box<dyn FrameSource>)> = Vec::new();
+        for eye in [
+            dinovision::camera::Eye::Left,
+            dinovision::camera::Eye::Right,
+        ] {
+            match dinovision::camera::PassthroughCamera::new(config.image_size, eye, CAPTURE_SIZE)
+            {
+                Ok(camera) => {
+                    info!("{eye:?} camera open");
+                    sources.push((eye, Box::new(camera)));
+                }
+                Err(e) => warn!("{eye:?} camera unavailable: {e}"),
+            }
+        }
+        if sources.is_empty() {
+            warn!(
+                "no camera opened; falling back to the test pattern. Grant it with: \
+                 adb shell pm grant rust.dinovision_xr horizonos.permission.HEADSET_CAMERA"
+            );
+            sources.push((
+                dinovision::camera::Eye::Left,
+                Box::new(TestPattern::new(config.image_size)),
+            ));
+        }
+
+        let eyes: Vec<EyePipeline> = sources
+            .into_iter()
+            .map(|(eye, source)| EyePipeline {
+                source,
+                // No plan cache: two sessions would race on the same file.
+                worker: inference::spawn(
+                    Arc::clone(context),
+                    config.clone(),
+                    if have_weights {
+                        Weights::SafeTensors(weights_path.clone())
+                    } else {
+                        Weights::Synthetic
+                    },
+                    None,
+                    chunks,
+                    display.clone(),
+                ),
+                view: GridView::new(context, surface.format(), view_grid),
+                smoothed: Vec::new(),
+                last_shown: 0,
+                last_submit: Instant::now(),
+                eye,
+            })
+            .collect();
+        info!(
+            "{} eye pipeline(s) — {}",
+            eyes.len(),
+            if eyes.len() > 1 { "stereo" } else { "monocular" }
         );
-
-        // The passthrough camera if it opens, the synthetic scene if not —
-        // a missing runtime permission or an older Horizon OS should
-        // degrade to something visible rather than a black screen.
-        let source: Box<dyn FrameSource> = match dinovision::camera::PassthroughCamera::new(
-            config.image_size,
-            CAMERA_EYE,
-            CAPTURE_SIZE,
-        ) {
-            Ok(camera) => {
-                info!("passthrough camera open");
-                Box::new(camera)
-            }
-            Err(e) => {
-                warn!(
-                    "passthrough camera unavailable ({e}); falling back to the test pattern. \
-                     Grant it with: adb shell pm grant rust.dinovision_xr \
-                     horizonos.permission.HEADSET_CAMERA"
-                );
-                Box::new(TestPattern::new(config.image_size))
-            }
-        };
 
         Self {
             surface,
-            view,
-            source,
+            eyes,
             config,
-            worker,
-            last_shown: 0,
             frames: 0,
             last_report: Instant::now(),
             inference_count: 0,
             interval: read_interval(),
-            last_submit: Instant::now(),
             camera_active: true,
             raw_camera,
             raw_scratch: Vec::new(),
@@ -285,7 +317,6 @@ impl App {
                 [t * aspect, t]
             }),
             logged_fov: false,
-            smoothed: Vec::new(),
         }
     }
 
@@ -301,71 +332,77 @@ impl App {
             return;
         }
         self.camera_active = active;
-        if active {
-            match dinovision::camera::PassthroughCamera::new(
-                self.config.image_size,
-                CAMERA_EYE,
-                CAPTURE_SIZE,
-            ) {
-                Ok(camera) => {
-                    info!("camera reacquired on focus");
-                    self.source = Box::new(camera);
+        let size = self.config.image_size;
+        for pipeline in &mut self.eyes {
+            if active {
+                match dinovision::camera::PassthroughCamera::new(
+                    size,
+                    pipeline.eye,
+                    CAPTURE_SIZE,
+                ) {
+                    Ok(camera) => {
+                        info!("{:?} camera reacquired on focus", pipeline.eye);
+                        pipeline.source = Box::new(camera);
+                    }
+                    Err(e) => warn!("could not reacquire the {:?} camera: {e}", pipeline.eye),
                 }
-                Err(e) => warn!("could not reacquire the camera: {e}"),
+            } else {
+                // Dropping the camera closes the device and stops the stream.
+                info!("releasing the {:?} camera on focus loss", pipeline.eye);
+                pipeline.source = Box::new(TestPattern::new(size));
             }
-        } else {
-            // Dropping the camera closes the device and stops the stream.
-            info!("releasing the camera on focus loss");
-            self.source = Box::new(TestPattern::new(self.config.image_size));
         }
     }
 
     fn render(&mut self, context: &gpu::Context, encoder: &mut gpu::CommandEncoder) {
-        // Keep the worker fed. It reports not-ready while busy, and frames
-        // offered meanwhile are dropped rather than queued — a queued frame
-        // would be stale by the time it ran.
-        if self.worker.is_ready()
-            && self.last_submit.elapsed() >= self.interval
-            && let Some(rgb) = self.source.next_frame()
-        {
-            let patches = dinovision::preprocess::patches_from_rgb8(rgb, &self.config);
-            if self.worker.submit(patches) {
-                self.last_submit = Instant::now();
+        let interval = self.interval;
+        let raw = self.raw_camera;
+        let config = self.config.clone();
+        for pipeline in &mut self.eyes {
+            // Keep each worker fed. They report not-ready while busy, and
+            // frames offered meanwhile are dropped rather than queued — a
+            // queued frame would be stale by the time it ran.
+            if pipeline.worker.is_ready()
+                && pipeline.last_submit.elapsed() >= interval
+                && let Some(rgb) = pipeline.source.next_frame()
+            {
+                let patches = dinovision::preprocess::patches_from_rgb8(rgb, &config);
+                if pipeline.worker.submit(patches) {
+                    pipeline.last_submit = Instant::now();
+                }
             }
-        }
 
-        if self.raw_camera {
-            // Straight to the display, no model in the way. The point is to
-            // judge geometry — field of view, framing, orientation —
-            // separately from anything the network does to it.
-            if let Some(rgb) = self.source.next_frame() {
-                self.raw_scratch.clear();
-                self.raw_scratch
-                    .extend(rgb.iter().map(|&b| b as f32 / 255.0));
-                self.view.upload(context, &self.raw_scratch);
+            if raw {
+                // Straight to the display, no model in the way, for judging
+                // geometry separately from anything the network does.
+                if let Some(rgb) = pipeline.source.next_frame() {
+                    self.raw_scratch.clear();
+                    self.raw_scratch
+                        .extend(rgb.iter().map(|&b| b as f32 / 255.0));
+                    pipeline.view.upload(context, &self.raw_scratch);
+                }
+                continue;
             }
-        } else {
-            // Pick up a completed result, if there is a new one.
-            let generation = self.worker.generation();
-            if generation != self.last_shown
-                && let Some(grid) = self.worker.latest()
+
+            let generation = pipeline.worker.generation();
+            if generation != pipeline.last_shown
+                && let Some(grid) = pipeline.worker.latest()
             {
                 // Blend towards the new frame rather than snapping to it.
                 // DINO features are sensitive enough that sensor noise and
                 // auto-exposure make individual patches jump between
                 // consecutive frames, which reads as constant flickering
-                // even with the head still. Averaging costs one frame of
-                // latency at ~12 Hz and removes most of it.
+                // even with the head still.
                 let new = grid.patch_rgb();
-                if self.smoothed.len() != new.len() {
-                    self.smoothed = new.to_vec();
+                if pipeline.smoothed.len() != new.len() {
+                    pipeline.smoothed = new.to_vec();
                 } else {
-                    for (s, &n) in self.smoothed.iter_mut().zip(new) {
+                    for (s, &n) in pipeline.smoothed.iter_mut().zip(new) {
                         *s += (n - *s) * SMOOTHING;
                     }
                 }
-                self.view.upload(context, &self.smoothed);
-                self.last_shown = generation;
+                pipeline.view.upload(context, &pipeline.smoothed);
+                pipeline.last_shown = generation;
                 self.inference_count += 1;
             }
         }
@@ -404,7 +441,10 @@ impl App {
                     self.logged_fov = true;
                 }
             }
-            self.view.set_transform(
+            // With two cameras each eye shows its own; with one, both show
+            // the same and the view is monocular.
+            let index = (eye as usize).min(self.eyes.len() - 1);
+            self.eyes[index].view.set_transform(
                 context,
                 eye as usize,
                 // Default: the camera image goes back exactly where it
@@ -436,7 +476,7 @@ impl App {
                 }],
                 depth_stencil: None,
             });
-            self.view.draw(&mut pass, eye as usize);
+            self.eyes[index].view.draw(&mut pass, eye as usize);
         }
 
         encoder.present(frame);
@@ -445,7 +485,7 @@ impl App {
 
         if self.last_report.elapsed() >= Duration::from_secs(5) {
             let secs = self.last_report.elapsed().as_secs_f64();
-            let latency = self
+            let latency = self.eyes[0]
                 .worker
                 .latest()
                 .map(|g| g.latency_ms)
@@ -463,10 +503,12 @@ impl App {
     }
 
     fn destroy(mut self, context: &gpu::Context) {
-        // Drop the worker first: it holds an `Arc<Context>` and must finish
-        // any in-flight submission before the surface goes away.
-        drop(self.worker);
-        self.view.destroy(context);
+        // Drop the workers first: each holds an `Arc<Context>` and must
+        // finish any in-flight submission before the surface goes away.
+        for pipeline in self.eyes.drain(..) {
+            drop(pipeline.worker);
+            pipeline.view.destroy(context);
+        }
         context.destroy_xr_surface(&mut self.surface);
     }
 }
