@@ -172,6 +172,11 @@ struct EyePipeline {
     last_shown: u64,
     last_submit: Instant,
     eye: dinovision::camera::Eye,
+    /// Head orientation when the in-flight frame was captured, and when
+    /// the frame currently on screen was. The difference between the
+    /// latter and the live pose is what keeps the image world-locked.
+    pending_orientation: Option<[f32; 4]>,
+    shown_orientation: Option<[f32; 4]>,
 }
 
 struct App {
@@ -192,6 +197,10 @@ struct App {
     /// Tangent of the image half-angle, per axis. See [`HALF_FOV_PATH`].
     camera_half_tan: Option<[f32; 2]>,
     logged_fov: bool,
+    /// Head orientation from the previous frame. Used when submitting, so
+    /// it is one frame stale — around 10 ms against the 100 ms the
+    /// inference itself takes, which is the lag that actually matters.
+    last_head: Option<[f32; 4]>,
 }
 
 impl App {
@@ -292,6 +301,8 @@ impl App {
                 last_shown: 0,
                 last_submit: Instant::now(),
                 eye,
+                pending_orientation: None,
+                shown_orientation: None,
             })
             .collect();
         info!(
@@ -311,6 +322,7 @@ impl App {
             camera_active: true,
             raw_camera,
             raw_scratch: Vec::new(),
+            last_head: None,
             camera_half_tan: read_half_fov().map(|v| {
                 let t = v.tan();
                 let aspect = CAPTURE_SIZE.0 as f32 / CAPTURE_SIZE.1 as f32;
@@ -358,6 +370,7 @@ impl App {
         let interval = self.interval;
         let raw = self.raw_camera;
         let config = self.config.clone();
+        let head = self.last_head;
         for pipeline in &mut self.eyes {
             // Keep each worker fed. They report not-ready while busy, and
             // frames offered meanwhile are dropped rather than queued — a
@@ -369,6 +382,9 @@ impl App {
                 let patches = dinovision::preprocess::patches_from_rgb8(rgb, &config);
                 if pipeline.worker.submit(patches) {
                     pipeline.last_submit = Instant::now();
+                    // Remember where the head was pointing, so the result
+                    // can be put back in the world where it was seen.
+                    pipeline.pending_orientation = head;
                 }
             }
 
@@ -403,6 +419,7 @@ impl App {
                 }
                 pipeline.view.upload(context, &pipeline.smoothed);
                 pipeline.last_shown = generation;
+                pipeline.shown_orientation = pipeline.pending_orientation;
                 self.inference_count += 1;
             }
         }
@@ -441,9 +458,23 @@ impl App {
                     self.logged_fov = true;
                 }
             }
+            let now = xr_view.pose.orientation;
+            if eye == 0 {
+                self.last_head = Some(now);
+            }
+
             // With two cameras each eye shows its own; with one, both show
             // the same and the view is monocular.
             let index = (eye as usize).min(self.eyes.len() - 1);
+
+            // Put the image back where the head was pointing when the
+            // camera saw it, so it holds still in the world while the view
+            // sweeps across it. Without this the picture is glued to the
+            // screen and drags a tenth of a second behind every turn.
+            let centre = self.eyes[index]
+                .shown_orientation
+                .and_then(|then| dinovision::render::reprojection_offset(then, now))
+                .unwrap_or([0.0, 0.0]);
             self.eyes[index].view.set_transform(
                 context,
                 eye as usize,
@@ -463,7 +494,7 @@ impl App {
                     Some(half_tan) => {
                         dinovision::render::EyeTransform::for_eye(fov, half_tan)
                     }
-                    None => dinovision::render::EyeTransform::filling(fov),
+                    None => dinovision::render::EyeTransform::filling_at(fov, centre),
                 },
             );
 

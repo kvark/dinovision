@@ -41,6 +41,35 @@ impl EyeTransform {
         offset: [0.0, 0.0],
     };
 
+    /// Fill an eye's field of view, centred on a given direction rather
+    /// than on the eye's axis.
+    ///
+    /// `centre_tan` is where the image's middle should sit, in tangent
+    /// units: `(x/-z, y/-z)` of the target direction expressed in the eye's
+    /// space. Zero is straight ahead and reproduces [`filling`].
+    ///
+    /// This is how the image gets to stay put while the head moves. The
+    /// content is as old as the last completed inference — a tenth of a
+    /// second here — so labelling it with the current head pose tells the
+    /// compositor to compensate for nothing, and it slides around with the
+    /// head. Feeding the direction the camera was *pointing when the frame
+    /// was captured* moves the image opposite to head motion, which is what
+    /// world-locked looks like.
+    pub fn filling_at(fov: [f32; 4], centre_tan: [f32; 2]) -> Self {
+        let [left, right, up, down] = fov;
+        let (tan_l, tan_r) = (left.tan(), right.tan());
+        let (tan_u, tan_d) = (up.tan(), down.tan());
+        let (span_x, span_y) = (tan_r - tan_l, tan_u - tan_d);
+        Self {
+            // Same size as filling the buffer.
+            scale: [1.0, 1.0],
+            offset: [
+                (2.0 * centre_tan[0] - (tan_r + tan_l)) / span_x,
+                (2.0 * centre_tan[1] - (tan_u + tan_d)) / span_y,
+            ],
+        }
+    }
+
     /// Fill an eye's field of view, recentred on its axis.
     ///
     /// The right default for passthrough parity: the system's own
@@ -204,5 +233,92 @@ impl GridView {
         context.destroy_buffer(self.cells_buf);
         context.destroy_buffer(self.params_buf);
         context.destroy_render_pipeline(&mut self.pipeline);
+    }
+}
+
+/// Rotate a vector by a quaternion `[x, y, z, w]`.
+fn rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let (qx, qy, qz, qw) = (q[0], q[1], q[2], q[3]);
+    // t = 2 * (q_vec × v); v' = v + qw * t + q_vec × t
+    let tx = 2.0 * (qy * v[2] - qz * v[1]);
+    let ty = 2.0 * (qz * v[0] - qx * v[2]);
+    let tz = 2.0 * (qx * v[1] - qy * v[0]);
+    [
+        v[0] + qw * tx + qy * tz - qz * ty,
+        v[1] + qw * ty + qz * tx - qx * tz,
+        v[2] + qw * tz + qx * ty - qy * tx,
+    ]
+}
+
+/// Where a direction that was straight ahead under `then` appears under
+/// `now`, in tangent units suitable for [`EyeTransform::filling_at`].
+///
+/// Both quaternions are `[x, y, z, w]` in the same reference space. The
+/// result is the image's centre after the head has moved, so a rotation to
+/// the right pushes the content left — the image staying put in the world
+/// while the view sweeps across it.
+///
+/// Returns `None` when the old direction has swung behind the viewer, where
+/// a tangent-plane shift stops meaning anything.
+pub fn reprojection_offset(then: [f32; 4], now: [f32; 4]) -> Option<[f32; 2]> {
+    // Forward under the capture pose, brought into the current eye's space
+    // by the inverse of the current pose.
+    let forward = rotate(then, [0.0, 0.0, -1.0]);
+    let inverse_now = [-now[0], -now[1], -now[2], now[3]];
+    let v = rotate(inverse_now, forward);
+    if v[2] >= -1e-3 {
+        return None;
+    }
+    Some([v[0] / -v[2], v[1] / -v[2]])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Straight ahead stays straight ahead when the head has not moved.
+    #[test]
+    fn no_motion_means_no_shift() {
+        let identity = [0.0, 0.0, 0.0, 1.0];
+        let offset = reprojection_offset(identity, identity).unwrap();
+        assert!(offset[0].abs() < 1e-6 && offset[1].abs() < 1e-6);
+    }
+
+    /// Turning the head right must push the content left, so the image
+    /// appears to stay where it was in the world.
+    #[test]
+    fn turning_right_pushes_content_left() {
+        let identity = [0.0, 0.0, 0.0, 1.0];
+        // +15 degrees about Y is a leftward yaw in a right-handed system
+        // looking down -Z, so -15 turns the view to the right.
+        let half = (-15.0f32).to_radians() * 0.5;
+        let turned_right = [0.0, half.sin(), 0.0, half.cos()];
+        let offset = reprojection_offset(identity, turned_right).unwrap();
+        assert!(
+            offset[0] < -0.1,
+            "expected the image to move left, got {offset:?}"
+        );
+        // The magnitude should be tan(15 deg) = 0.268.
+        assert!((offset[0] + 15.0f32.to_radians().tan()).abs() < 1e-3);
+        assert!(offset[1].abs() < 1e-6, "yaw should not shift vertically");
+    }
+
+    /// Looking up must push the content down.
+    #[test]
+    fn looking_up_pushes_content_down() {
+        let identity = [0.0, 0.0, 0.0, 1.0];
+        let half = 10.0f32.to_radians() * 0.5;
+        let looked_up = [half.sin(), 0.0, 0.0, half.cos()];
+        let offset = reprojection_offset(identity, looked_up).unwrap();
+        assert!(offset[1] < -0.1, "expected downward shift, got {offset:?}");
+        assert!(offset[0].abs() < 1e-6);
+    }
+
+    /// A view swung right round has nothing sensible to show.
+    #[test]
+    fn facing_away_has_no_offset() {
+        let identity = [0.0, 0.0, 0.0, 1.0];
+        let behind = [0.0, 1.0, 0.0, 0.0];
+        assert!(reprojection_offset(identity, behind).is_none());
     }
 }
