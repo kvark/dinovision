@@ -41,6 +41,26 @@ impl EyeTransform {
         offset: [0.0, 0.0],
     };
 
+    /// Fill an eye's field of view, recentred on its axis.
+    ///
+    /// The right default for passthrough parity: the system's own
+    /// passthrough maps these cameras across your whole view, so matching it
+    /// means spanning the frustum rather than inventing an angular size.
+    ///
+    /// Note this is *not* the same as filling the eye buffer. Headset frusta
+    /// are asymmetric and mirror between the eyes, so an image painted
+    /// edge-to-edge has its centre at a different angle in each eye, and the
+    /// two will not fuse. Spanning the frustum symmetrically about the axis
+    /// is what makes them agree.
+    pub fn filling(fov: [f32; 4]) -> Self {
+        let [left, right, up, down] = fov;
+        let half_tan = [
+            (right.tan() - left.tan()) * 0.5,
+            (up.tan() - down.tan()) * 0.5,
+        ];
+        Self::for_eye(fov, half_tan)
+    }
+
     /// Place an image into an eye whose frustum is `[left, right, up, down]`
     /// radians, as OpenXR reports it.
     ///

@@ -75,8 +75,13 @@ const RAW_CAMERA_PATH: &str = "/data/local/tmp/dinovision/raw_camera";
 /// 0.35 settles within a few frames while killing most of the jitter.
 const SMOOTHING: f32 = 0.35;
 
-/// Vertical half-angle of the camera image, in degrees, tunable without a
-/// rebuild so it can be dialled against real passthrough:
+/// Optional override for the camera image's vertical half-angle, in
+/// degrees.
+///
+/// Unset — the normal case — the image simply spans each eye's field of
+/// view, which is what passthrough itself does with these cameras. Only
+/// worth setting if the camera turns out to see meaningfully more or less
+/// than the display shows:
 ///
 /// ```text
 /// adb shell "echo 40 > /data/local/tmp/dinovision/camera_half_fov_deg"
@@ -84,19 +89,16 @@ const SMOOTHING: f32 = 0.35;
 ///
 /// The full frame is resampled rather than cropped, so the horizontal
 /// extent follows from the sensor aspect: for a rectilinear lens the
-/// tangents scale with the sensor dimensions, so `tan(hfov/2) = (w/h) *
-/// tan(vfov/2)`. Meta does not publish the figure and it is not in the
-/// standard metadata, hence a knob rather than a guess baked in.
+/// tangents scale with the sensor dimensions, giving
+/// `tan(hfov/2) = (w/h) · tan(vfov/2)`.
 const HALF_FOV_PATH: &str = "/data/local/tmp/dinovision/camera_half_fov_deg";
-const DEFAULT_HALF_FOV_DEG: f32 = 40.0;
 
-fn read_half_fov() -> f32 {
+fn read_half_fov() -> Option<f32> {
     let deg = std::fs::read_to_string(HALF_FOV_PATH)
         .ok()
-        .and_then(|s| s.trim().parse::<f32>().ok())
-        .unwrap_or(DEFAULT_HALF_FOV_DEG);
-    info!("camera half-FOV: {deg} deg");
-    deg.to_radians()
+        .and_then(|s| s.trim().parse::<f32>().ok())?;
+    info!("camera half-FOV override: {deg} deg");
+    Some(deg.to_radians())
 }
 
 /// Minimum gap between inference submissions, in milliseconds, read from a
@@ -175,7 +177,8 @@ struct App {
     raw_camera: bool,
     raw_scratch: Vec<f32>,
     /// Tangent of the image half-angle, per axis. See [`HALF_FOV_PATH`].
-    camera_half_tan: [f32; 2],
+    camera_half_tan: Option<[f32; 2]>,
+    logged_fov: bool,
     /// Exponentially smoothed view, damping per-frame feature jitter.
     smoothed: Vec<f32>,
 }
@@ -276,11 +279,12 @@ impl App {
             camera_active: true,
             raw_camera,
             raw_scratch: Vec::new(),
-            camera_half_tan: {
-                let v = read_half_fov().tan();
+            camera_half_tan: read_half_fov().map(|v| {
+                let t = v.tan();
                 let aspect = CAPTURE_SIZE.0 as f32 / CAPTURE_SIZE.1 as f32;
-                [v * aspect, v]
-            },
+                [t * aspect, t]
+            }),
+            logged_fov: false,
             smoothed: Vec::new(),
         }
     }
@@ -385,10 +389,41 @@ impl App {
                 xr_view.fov.angle_up,
                 xr_view.fov.angle_down,
             ];
+            if !self.logged_fov {
+                info!(
+                    "eye {eye} frustum: L {:.1} R {:.1} U {:.1} D {:.1} deg \
+                     (axis offset x {:.2} y {:.2})",
+                    fov[0].to_degrees(),
+                    fov[1].to_degrees(),
+                    fov[2].to_degrees(),
+                    fov[3].to_degrees(),
+                    -(fov[1].tan() + fov[0].tan()) / (fov[1].tan() - fov[0].tan()),
+                    -(fov[2].tan() + fov[3].tan()) / (fov[2].tan() - fov[3].tan()),
+                );
+                if eye + 1 == eyes {
+                    self.logged_fov = true;
+                }
+            }
             self.view.set_transform(
                 context,
                 eye as usize,
-                dinovision::render::EyeTransform::for_eye(fov, self.camera_half_tan),
+                // Default: the camera image goes back exactly where it
+                // came from, filling the eye buffer 1:1. No projection, no
+                // angular reasoning — the frame is 2D and stays 2D.
+                //
+                // The overrides exist because a headset's frusta are
+                // asymmetric in principle, which would make an
+                // edge-to-edge image sit at a different angle in each eye.
+                // Whether that is large enough to matter on this device is
+                // a measurement, not an assumption — the frustum is logged
+                // at startup — so it stays opt-in until the number says
+                // otherwise.
+                match self.camera_half_tan {
+                    Some(half_tan) => {
+                        dinovision::render::EyeTransform::for_eye(fov, half_tan)
+                    }
+                    None => dinovision::render::EyeTransform::FULLSCREEN,
+                },
             );
 
             let mut pass = encoder.render("eye", gpu::RenderTargetSet {
