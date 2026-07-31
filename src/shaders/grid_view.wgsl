@@ -29,9 +29,12 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
     let y = f32(vi & 2u) * 2.0 - 1.0;
     var out: VsOut;
     out.position = vec4<f32>(x, y, 0.0, 1.0);
-    // Vulkan NDC puts y = -1 at the top, which is where grid row 0 belongs,
-    // so this maps straight through with no flip.
-    out.uv = vec2<f32>(x, y) * 0.5 + 0.5;
+    // Blade sets a negative-height viewport ("always flipped y", see
+    // `Viewport::to_vk`), so clip y = +1 is the *top* of the framebuffer
+    // rather than the bottom as raw Vulkan would have it. Row 0 of the grid
+    // is the top of the image, so v has to be negated to meet it. Without
+    // this the whole view is upside down.
+    out.uv = vec2<f32>(x, -y) * 0.5 + 0.5;
     return out;
 }
 
