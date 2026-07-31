@@ -447,22 +447,23 @@ impl App {
             self.eyes[index].view.set_transform(
                 context,
                 eye as usize,
-                // Default: the camera image goes back exactly where it
-                // came from, filling the eye buffer 1:1. No projection, no
-                // angular reasoning — the frame is 2D and stays 2D.
+                // Same size as filling the buffer, but recentred on each
+                // eye's own axis. Still a 2D scale and offset; nothing is
+                // projected.
                 //
-                // The overrides exist because a headset's frusta are
-                // asymmetric in principle, which would make an
-                // edge-to-edge image sit at a different angle in each eye.
-                // Whether that is large enough to matter on this device is
-                // a measurement, not an assumption — the frustum is logged
-                // at startup — so it stays opt-in until the number says
-                // otherwise.
+                // The recentring is not optional, and this device says so
+                // with numbers. Its frusta are asymmetric and mirrored —
+                // left eye L -49.0 R +45.0, right eye L -45.0 R +49.0 — so
+                // an image filling the buffer has its centre at -2.0 deg in
+                // the left eye and +2.0 deg in the right. That is 4 deg of
+                // *divergence*, pulling the eyes apart, against a fusion
+                // limit of roughly 1 deg. It reads exactly as "the object
+                // is further left in my left eye" and it cannot converge.
                 match self.camera_half_tan {
                     Some(half_tan) => {
                         dinovision::render::EyeTransform::for_eye(fov, half_tan)
                     }
-                    None => dinovision::render::EyeTransform::FULLSCREEN,
+                    None => dinovision::render::EyeTransform::filling(fov),
                 },
             );
 
