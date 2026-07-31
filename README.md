@@ -6,13 +6,19 @@ network. The camera image is encoded to DINOv3 patch features and those
 features are turned back into something viewable, so the wearer sees the
 world through a DINO roundtrip.
 
-Status: **runs in the headset on real DINOv3 weights.** The XR app reaches
-`FOCUSED` on a Quest 3S, renders feature colours to both eyes, and fits its
-colour basis on device from live features. The encoder takes ~140 ms in a
-live VR session.
+Status: **the full roundtrip runs in the headset.** A Quest 3S encodes to
+DINOv3 features and reconstructs RGB from them at **34 Hz render / 12.6 Hz
+inference**, on real weights.
+
+**Meganeura does both halves.** The encoder is Meganeura inference; the
+decoder was *trained* in Meganeura too — its autodiff builds the backward
+pass (47 forward nodes → 122 with backward), its Adam runs the updates, and
+`session.step()` does forward, backward, and optimizer in one GPU
+submission. There is no PyTorch anywhere in this project, at any stage.
 
 Not done: the passthrough camera. Frames come from a synthetic scene, so
-this is not yet "seeing the world through DINO".
+this is not yet "seeing the world through DINO" — but everything between
+pixels-in and pixels-out is real.
 
 ## Layout
 
@@ -250,6 +256,13 @@ own path to the input would answer a different one.
 cargo run --release --example train_decoder -- <image-dir> <model.safetensors> [steps] [images]
 cargo run --release --features capture --example viewer -- model.safetensors decoder.bin
 ```
+
+**The training is Meganeura's own**, which is half the point of the
+exercise: `train::build` with `Mode::Training` runs the autodiff that turns
+47 forward nodes into a 122-node forward-plus-backward graph, `set_adam`
+drives the optimizer, and each `session.step()` is forward, backward, and
+parameter update in one submission. The same runtime that serves the model
+on a headset trained the model on a desktop.
 
 Training precomputes features once per image rather than re-encoding every
 step — the encoder is frozen, so running it in the loop would cost ~30× the
