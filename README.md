@@ -134,10 +134,24 @@ adb logcat -v time | grep -E "dinovision|RustStdoutStderr"
 It falls back to synthetic weights if the checkpoint is absent, and logs
 render and inference rates separately every five seconds.
 
-**The headset must be awake and worn.** With `mWakefulness=Asleep` the
-OpenXR session never reaches `READY`, and `adb shell am start` silently
-queues behind the shell: `Launch is blocked because: a Reprojected OS dialog
-is currently showing`.
+**The headset must be worn**, and awake is not enough. `adb shell am start`
+silently caches the launch instead of running it:
+
+```text
+Launch is blocked because: a Reprojected OS dialog is currently showing
+```
+
+That message is misleading. Check what is actually on top:
+
+```sh
+adb shell dumpsys activity activities | grep topResumedActivity
+```
+
+`com.oculus.os.vrlockscreen/.SensorLockActivity` means the proximity sensor
+has locked the headset because nobody is wearing it. `mWakefulness=Awake`
+does not help, `wm dismiss-keyguard` does nothing, and there is no adb-side
+override — only putting the headset on clears it. With `mWakefulness=Asleep`
+the OpenXR session additionally never reaches `READY`.
 
 Two Horizon OS behaviours worth knowing, both learned the hard way:
 
