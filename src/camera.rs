@@ -11,8 +11,10 @@
 //! * `horizonos.permission.HEADSET_CAMERA` **granted at runtime**. Declaring
 //!   it is not enough. For a POC:
 //!   `adb shell pm grant rust.dinovision_xr horizonos.permission.HEADSET_CAMERA`
-//! * minSdk 34 and an NDK new enough to have
-//!   `ACameraManager_getTagFromName` — r23 has neither.
+//! * minSdk 34 and NDK r27 for the API-34 sysroot. Note that Horizon OS
+//!   v205 does *not* export `ACameraManager_getTagFromName`, so Meta's
+//!   vendor tags cannot be resolved by name; cameras are identified by
+//!   lens facing and supported formats instead.
 //! * Passthrough enabled on the device.
 //!
 //! The camera delivers 1280×960 YUV420 at 60 Hz. The encoder wants a
@@ -21,7 +23,7 @@
 
 #![cfg(target_os = "android")]
 
-use std::ffi::{CString, c_char, c_int, c_void};
+use std::ffi::{c_char, c_int, c_void};
 
 use crate::source::FrameSource;
 
@@ -84,6 +86,45 @@ const TEMPLATE_PREVIEW: c_int = 1;
 const ACAMERA_OK: c_int = 0;
 const AMEDIA_OK: c_int = 0;
 
+/// Standard metadata tags, section ordinal `<< 16` plus index.
+///
+/// Meta's vendor tags would be nicer, but resolving a vendor tag by name
+/// needs `ACameraManager_getTagFromName`, and Horizon OS v205 does not
+/// export it — linking against it stops the whole library from loading
+/// with `UnsatisfiedLinkError`. Standard tags are all that is portable
+/// here, so the passthrough cameras get identified by what they can do
+/// rather than by what they are called.
+const ACAMERA_LENS_FACING: u32 = (8 << 16) + 5;
+const ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS: u32 = (13 << 16) + 10;
+
+/// The passthrough cameras look outward at the world, so they report
+/// `LENS_FACING_BACK`. The Quest also exposes a front-facing camera —
+/// the avatar one — which advertises the same resolutions but is
+/// separately restricted and denies `openCamera` outright.
+const LENS_FACING_BACK: u8 = 1;
+
+/// Camera2 error codes, so a failure says something rather than showing a
+/// bare negative number.
+fn camera_error(code: c_int) -> &'static str {
+    match code {
+        -10001 => "invalid parameter",
+        -10002 => "camera disconnected",
+        -10003 => "not enough memory",
+        -10004 => "metadata not found",
+        -10005 => "camera device error",
+        -10006 => "camera service error",
+        -10007 => "session closed",
+        -10008 => "invalid operation",
+        -10009 => "stream configure failed",
+        -10010 => "camera in use",
+        -10011 => "max cameras in use",
+        -10012 => "camera disabled",
+        -10013 => "permission denied",
+        -10014 => "unsupported operation",
+        _ => "unknown",
+    }
+}
+
 #[link(name = "camera2ndk")]
 unsafe extern "C" {
     fn ACameraManager_create() -> *mut ACameraManager;
@@ -94,12 +135,6 @@ unsafe extern "C" {
         m: *mut ACameraManager,
         id: *const c_char,
         out: *mut *mut ACameraMetadata,
-    ) -> c_int;
-    fn ACameraManager_getTagFromName(
-        m: *mut ACameraManager,
-        id: *const c_char,
-        name: *const c_char,
-        tag: *mut u32,
     ) -> c_int;
     fn ACameraManager_openCamera(
         m: *mut ACameraManager,
@@ -241,12 +276,12 @@ impl PassthroughCamera {
             let ids = std::slice::from_raw_parts((*list).camera_ids, (*list).num_cameras as usize);
             log::info!("{} cameras visible", ids.len());
 
-            let chosen = Self::pick(manager, ids, eye);
-            let Some(id) = chosen else {
+            let candidates = Self::candidates(manager, ids, eye, capture);
+            if candidates.is_empty() {
                 ACameraManager_deleteCameraIdList(list);
                 ACameraManager_delete(manager);
-                return Err("no passthrough camera found".into());
-            };
+                return Err("no outward-facing camera offers the requested format".into());
+            }
 
             // --- Reader and its surface ---
             let mut reader: *mut AImageReader = std::ptr::null_mut();
@@ -273,15 +308,39 @@ impl PassthroughCamera {
                 on_disconnected,
                 on_error,
             };
+            // Try each candidate in preference order. Which camera id maps
+            // to which physical sensor is not documented, and some are
+            // restricted in ways that only surface at open time, so trying
+            // beats predicting.
             let mut device: *mut ACameraDevice = std::ptr::null_mut();
-            let status = ACameraManager_openCamera(manager, id, &mut callbacks, &mut device);
+            let mut last = ACAMERA_OK;
+            for &id in &candidates {
+                let status = ACameraManager_openCamera(manager, id, &mut callbacks, &mut device);
+                if status == ACAMERA_OK && !device.is_null() {
+                    log::info!("opened camera {:?}", std::ffi::CStr::from_ptr(id));
+                    break;
+                }
+                log::warn!(
+                    "camera {:?} would not open: {} ({status})",
+                    std::ffi::CStr::from_ptr(id),
+                    camera_error(status)
+                );
+                last = status;
+                device = std::ptr::null_mut();
+            }
             ACameraManager_deleteCameraIdList(list);
-            if status != ACAMERA_OK || device.is_null() {
+            if device.is_null() {
                 AImageReader_delete(reader);
                 ACameraManager_delete(manager);
                 return Err(format!(
-                    "openCamera failed ({status}); \
-                     the permission is granted at runtime, not by the manifest"
+                    "no camera would open; last error {} ({last}){}",
+                    camera_error(last),
+                    if last == -10013 {
+                        " — HEADSET_CAMERA is a runtime permission and must be \
+                         granted, and passthrough must be enabled"
+                    } else {
+                        ""
+                    }
                 ));
             }
 
@@ -348,60 +407,101 @@ impl PassthroughCamera {
 
     /// Find the passthrough camera for the requested eye.
     ///
-    /// Meta tags them `com.meta.extra_metadata.camera_source` (0 =
-    /// passthrough, distinguishing them from the avatar cameras) and
-    /// `camera_position` (0 = left, 1 = right). If the tags are missing —
-    /// a different OS version, say — fall back to the first camera rather
-    /// than failing outright, since a wrong picture beats none while
-    /// bringing this up.
-    unsafe fn pick(
+    /// Meta identifies these with vendor tags, but resolving a vendor tag
+    /// needs `ACameraManager_getTagFromName`, which Horizon OS v205 does not
+    /// export — and merely *linking* it prevents the library from loading at
+    /// all. So the cameras are identified by capability instead: the
+    /// passthrough pair are the ones offering the requested YUV420 size.
+    /// Among those, the list order is left then right, matching how Meta
+    /// numbers them.
+    unsafe fn candidates(
         manager: *mut ACameraManager,
         ids: &[*const c_char],
         eye: Eye,
-    ) -> Option<*const c_char> {
+        capture: (i32, i32),
+    ) -> Vec<*const c_char> {
         unsafe {
-            let source_name = CString::new("com.meta.extra_metadata.camera_source").unwrap();
-            let position_name = CString::new("com.meta.extra_metadata.camera_position").unwrap();
-
+            let mut matching = Vec::new();
             for &id in ids {
-                let read = |name: &CString| -> Option<u8> {
-                    let mut tag = 0u32;
-                    if ACameraManager_getTagFromName(manager, id, name.as_ptr(), &mut tag)
-                        != ACAMERA_OK
-                    {
-                        return None;
-                    }
-                    let mut md: *mut ACameraMetadata = std::ptr::null_mut();
-                    if ACameraManager_getCameraCharacteristics(manager, id, &mut md) != ACAMERA_OK {
-                        return None;
-                    }
-                    let mut entry = ACameraMetadataConstEntry {
-                        tag: 0,
-                        kind: 0,
-                        count: 0,
-                        data: std::ptr::null(),
-                    };
-                    let ok = ACameraMetadata_getConstEntry(md, tag, &mut entry) == ACAMERA_OK
-                        && entry.count > 0
-                        && !entry.data.is_null();
-                    let value = ok.then(|| *entry.data);
-                    ACameraMetadata_free(md);
-                    value
-                };
+                let mut md: *mut ACameraMetadata = std::ptr::null_mut();
+                if ACameraManager_getCameraCharacteristics(manager, id, &mut md) != ACAMERA_OK {
+                    continue;
+                }
 
-                let source = read(&source_name);
-                let position = read(&position_name);
+                let mut entry = ACameraMetadataConstEntry {
+                    tag: 0,
+                    kind: 0,
+                    count: 0,
+                    data: std::ptr::null(),
+                };
+                let facing = (ACameraMetadata_getConstEntry(md, ACAMERA_LENS_FACING, &mut entry)
+                    == ACAMERA_OK
+                    && entry.count > 0)
+                    .then(|| *entry.data);
+
+                let mut supported = false;
+                let mut entry = ACameraMetadataConstEntry {
+                    tag: 0,
+                    kind: 0,
+                    count: 0,
+                    data: std::ptr::null(),
+                };
+                if ACameraMetadata_getConstEntry(
+                    md,
+                    ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS,
+                    &mut entry,
+                ) == ACAMERA_OK
+                    && !entry.data.is_null()
+                {
+                    // int32[n * 4]: format, width, height, is-input.
+                    let values =
+                        std::slice::from_raw_parts(entry.data as *const i32, entry.count as usize);
+                    supported = values.chunks_exact(4).any(|c| {
+                        c[0] == AIMAGE_FORMAT_YUV_420_888
+                            && c[1] == capture.0
+                            && c[2] == capture.1
+                            && c[3] == 0
+                    });
+                }
+                ACameraMetadata_free(md);
+
                 log::info!(
-                    "camera {:?}: source={source:?} position={position:?}",
-                    std::ffi::CStr::from_ptr(id)
+                    "camera {:?}: facing={facing:?} offers {}x{} YUV420: {supported}",
+                    std::ffi::CStr::from_ptr(id),
+                    capture.0,
+                    capture.1
                 );
-                if source == Some(0) && position == Some(eye.position()) {
-                    return Some(id);
+                if supported {
+                    matching.push((id, facing));
                 }
             }
 
-            log::warn!("no camera carried Meta's passthrough tags; using the first one");
-            ids.first().copied()
+            // Outward-facing first, and within that the requested eye
+            // first — but keep the rest as fallbacks, since the mapping
+            // from camera id to physical sensor is undocumented.
+            let (mut outward, inward): (Vec<_>, Vec<_>) = matching
+                .into_iter()
+                .partition(|&(_, facing)| facing == Some(LENS_FACING_BACK));
+
+            let wanted = eye.position() as usize;
+            if wanted < outward.len() {
+                outward.swap(0, wanted);
+            }
+            let ordered: Vec<*const c_char> = outward
+                .into_iter()
+                .chain(inward)
+                .map(|(id, _)| id)
+                .collect();
+
+            if ordered.is_empty() {
+                log::warn!(
+                    "no camera advertises {}x{} YUV420; trying all of them",
+                    capture.0,
+                    capture.1
+                );
+                return ids.to_vec();
+            }
+            ordered
         }
     }
 
