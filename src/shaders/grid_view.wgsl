@@ -1,14 +1,21 @@
-// Full-screen view of the DINO feature grid.
+// The feature grid, drawn as a head-locked 2D overlay.
 //
-// One quad covering the eye buffer, coloured by bilinear interpolation over
-// the grid x grid patch colours. At 14x14 across a whole field of view the
-// result is extremely soft; that softness is the honest resolution of the
-// representation, not a filtering artefact.
+// A quad in clip space with a per-eye scale and offset. No 3D: the content
+// is flat and pinned to the head, so nothing here needs a view or a
+// projection matrix.
+//
+// The per-eye transform is not optional decoration, though. A headset's
+// frusta are asymmetric — the view axis is not at the centre of the eye
+// buffer, and the two eyes differ — so painting identical pixels into both
+// buffers puts the same content at different apparent angles and the views
+// refuse to fuse. `offset` recentres on each eye's view axis; `scale` sizes
+// the image to the angle the camera actually saw, instead of stretching it
+// across the whole display and looking zoomed.
 
 struct Params {
+    scale: vec2<f32>,
+    offset: vec2<f32>,
     grid: u32,
-    // Storage buffers want a 16-byte-aligned struct; keep the padding
-    // explicit rather than relying on the layout rules.
     pad0: u32,
     pad1: u32,
     pad2: u32,
@@ -23,18 +30,23 @@ struct VsOut {
 
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
-    // Full-screen triangle rather than two triangles: no diagonal seam,
-    // and one fewer vertex to no purpose.
-    let x = f32((vi << 1u) & 2u) * 2.0 - 1.0;
-    let y = f32(vi & 2u) * 2.0 - 1.0;
+    // Two triangles over the unit square.
+    var xs = array<f32, 6>(-1.0, 1.0, -1.0, -1.0, 1.0, 1.0);
+    var ys = array<f32, 6>(-1.0, -1.0, 1.0, 1.0, -1.0, 1.0);
+    let x = xs[vi];
+    let y = ys[vi];
+
     var out: VsOut;
-    out.position = vec4<f32>(x, y, 0.0, 1.0);
-    // Blade sets a negative-height viewport ("always flipped y", see
-    // `Viewport::to_vk`), so clip y = +1 is the *top* of the framebuffer
-    // rather than the bottom as raw Vulkan would have it. Row 0 of the grid
-    // is the top of the image, so v has to be negated to meet it. Without
-    // this the whole view is upside down.
-    out.uv = vec2<f32>(x, -y) * 0.5 + 0.5;
+    out.position = vec4<f32>(
+        x * params.scale.x + params.offset.x,
+        y * params.scale.y + params.offset.y,
+        0.0,
+        1.0,
+    );
+    // Blade uses a negative-height viewport, so clip +y is the top of the
+    // framebuffer. Row 0 of the grid is the top of the image, so v runs
+    // opposite to y.
+    out.uv = vec2<f32>(x * 0.5 + 0.5, 0.5 - y * 0.5);
     return out;
 }
 

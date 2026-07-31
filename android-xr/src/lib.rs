@@ -75,6 +75,29 @@ const RAW_CAMERA_PATH: &str = "/data/local/tmp/dinovision/raw_camera";
 /// 0.35 settles within a few frames while killing most of the jitter.
 const SMOOTHING: f32 = 0.35;
 
+/// Half-angle the camera image spans, in degrees, tunable without a
+/// rebuild so it can be dialled against real passthrough:
+///
+/// ```text
+/// adb shell "echo 40 > /data/local/tmp/dinovision/camera_half_fov_deg"
+/// ```
+///
+/// The sensor is 1280x960 and gets centre-cropped square, so what reaches
+/// the display spans the camera's *vertical* field. Meta does not publish
+/// the number and it is not in the standard metadata, hence a knob rather
+/// than a constant.
+const HALF_FOV_PATH: &str = "/data/local/tmp/dinovision/camera_half_fov_deg";
+const DEFAULT_HALF_FOV_DEG: f32 = 40.0;
+
+fn read_half_fov() -> f32 {
+    let deg = std::fs::read_to_string(HALF_FOV_PATH)
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .unwrap_or(DEFAULT_HALF_FOV_DEG);
+    info!("camera half-FOV: {deg} deg");
+    deg.to_radians()
+}
+
 /// Minimum gap between inference submissions, in milliseconds, read from a
 /// pushed file so it can be changed without rebuilding:
 ///
@@ -150,6 +173,7 @@ struct App {
     /// Bypass inference and show the camera frame. See [`RAW_CAMERA_PATH`].
     raw_camera: bool,
     raw_scratch: Vec<f32>,
+    camera_half_fov: f32,
     /// Exponentially smoothed view, damping per-frame feature jitter.
     smoothed: Vec<f32>,
 }
@@ -250,6 +274,7 @@ impl App {
             camera_active: true,
             raw_camera,
             raw_scratch: Vec::new(),
+            camera_half_fov: read_half_fov(),
             smoothed: Vec::new(),
         }
     }
@@ -344,17 +369,33 @@ impl App {
 
         let eyes = frame.xr_view_count().min(MAX_EYES as u32);
         for eye in 0..eyes {
+            // Each eye's frustum is asymmetric and differs from the other's,
+            // so the overlay has to be placed per eye. Skipping this is what
+            // made the two views refuse to fuse.
+            let xr_view = frame.xr_view(eye);
+            let fov = [
+                xr_view.fov.angle_left,
+                xr_view.fov.angle_right,
+                xr_view.fov.angle_up,
+                xr_view.fov.angle_down,
+            ];
+            self.view.set_transform(
+                context,
+                eye as usize,
+                dinovision::render::EyeTransform::for_eye(fov, self.camera_half_fov),
+            );
+
             let mut pass = encoder.render("eye", gpu::RenderTargetSet {
                 colors: &[gpu::RenderTarget {
                     view: frame.xr_texture_view(eye),
                     // The view covers every pixel, so clearing would only
                     // be wasted bandwidth on a tiler.
-                    init_op: gpu::InitOp::DontCare,
+                    init_op: gpu::InitOp::Clear(gpu::TextureColor::OpaqueBlack),
                     finish_op: gpu::FinishOp::Store,
                 }],
                 depth_stencil: None,
             });
-            self.view.draw(&mut pass);
+            self.view.draw(&mut pass, eye as usize);
         }
 
         encoder.present(frame);

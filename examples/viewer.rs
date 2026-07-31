@@ -87,7 +87,7 @@ impl Viewer {
                 }],
                 depth_stencil: None,
             });
-            self.view.draw(&mut pass);
+            self.view.draw(&mut pass, 0);
         }
         self.encoder.present(frame);
         let _sp = self.context.submit(&mut self.encoder);

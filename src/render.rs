@@ -9,11 +9,60 @@ use blade_graphics as gpu;
 
 use crate::pca::COMPONENTS;
 
+/// Maximum eyes we allocate parameter slots for.
+pub const MAX_EYES: usize = 2;
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params {
+    scale: [f32; 2],
+    offset: [f32; 2],
     grid: u32,
     pad: [u32; 3],
+}
+
+/// Where a flat overlay lands in one eye's clip space.
+///
+/// Purely 2D. The only thing an eye's frustum contributes to a head-locked
+/// image is where its axis sits and how wide the image should be — a scale
+/// and an offset — so that is all this carries.
+#[derive(Clone, Copy, Debug)]
+pub struct EyeTransform {
+    pub scale: [f32; 2],
+    pub offset: [f32; 2],
+}
+
+impl EyeTransform {
+    /// Fills the eye buffer exactly. Right for a flat window, wrong for a
+    /// headset, where it stretches the image over the whole field of view
+    /// and ignores the frustum's asymmetry.
+    pub const FULLSCREEN: Self = Self {
+        scale: [1.0, 1.0],
+        offset: [0.0, 0.0],
+    };
+
+    /// Place an image spanning `half_fov` radians into an eye whose frustum
+    /// is `[left, right, up, down]` radians, as OpenXR reports it.
+    ///
+    /// A ray at angle θ from the view axis lands at clip
+    /// `(2·tanθ − (tanR + tanL)) / (tanR − tanL)`, so the quad's ±1 edges
+    /// map to a scale of `2·tan(half_fov) / (tanR − tanL)` about an offset
+    /// of `−(tanR + tanL) / (tanR − tanL)`.
+    ///
+    /// Headset frusta are asymmetric and differ between eyes, which is why
+    /// the offset is not zero and not shared: dropping it is what leaves the
+    /// two views unfusable.
+    pub fn for_eye(fov: [f32; 4], half_fov: f32) -> Self {
+        let [left, right, up, down] = fov;
+        let (tan_l, tan_r) = (left.tan(), right.tan());
+        let (tan_u, tan_d) = (up.tan(), down.tan());
+        let (span_x, span_y) = (tan_r - tan_l, tan_u - tan_d);
+        let half = half_fov.tan();
+        Self {
+            scale: [2.0 * half / span_x, 2.0 * half / span_y],
+            offset: [-(tan_r + tan_l) / span_x, -(tan_u + tan_d) / span_y],
+        }
+    }
 }
 
 #[derive(blade_macros::ShaderData)]
@@ -53,9 +102,11 @@ impl GridView {
             multisample_state: gpu::MultisampleState::default(),
         });
 
+        // One slot per eye: the projection differs between them, and both
+        // are in flight within a single frame's submission.
         let params_buf = context.create_buffer(gpu::BufferDesc {
             name: "grid-view-params",
-            size: std::mem::size_of::<Params>() as u64,
+            size: (std::mem::size_of::<Params>() * MAX_EYES) as u64,
             memory: gpu::Memory::Shared,
         });
         let cells_buf = context.create_buffer(gpu::BufferDesc {
@@ -70,13 +121,11 @@ impl GridView {
             cells_buf,
             grid,
         };
-        unsafe {
-            *(view.params_buf.data() as *mut Params) = Params {
-                grid: grid as u32,
-                pad: [0; 3],
-            };
+        // Full-screen until the caller supplies per-eye transforms, which
+        // is right for a window and wrong for a headset.
+        for eye in 0..MAX_EYES {
+            view.set_transform(context, eye, EyeTransform::FULLSCREEN);
         }
-        context.sync_buffer(view.params_buf);
         // A mid-grey field, so a failure to ever produce a result looks
         // like "no data" rather than like a working black-and-nothing view.
         view.upload(context, &vec![0.5; grid * grid * COMPONENTS]);
@@ -94,17 +143,33 @@ impl GridView {
         context.sync_buffer(self.cells_buf);
     }
 
-    /// Draw into an already-started render pass.
-    pub fn draw(&self, pass: &mut gpu::RenderCommandEncoder) {
+    /// Set where the overlay lands in one eye.
+    pub fn set_transform(&mut self, context: &gpu::Context, eye: usize, t: EyeTransform) {
+        debug_assert!(eye < MAX_EYES);
+        unsafe {
+            let slot = (self.params_buf.data() as *mut Params).add(eye);
+            *slot = Params {
+                scale: t.scale,
+                offset: t.offset,
+                grid: self.grid as u32,
+                pad: [0; 3],
+            };
+        }
+        context.sync_buffer(self.params_buf);
+    }
+
+    /// Draw into an already-started render pass, using `eye`'s transform.
+    pub fn draw(&self, pass: &mut gpu::RenderCommandEncoder, eye: usize) {
+        let offset = (eye.min(MAX_EYES - 1) * std::mem::size_of::<Params>()) as u64;
         let mut encoder = pass.with(&self.pipeline);
         encoder.bind(
             0,
             &ViewData {
-                params: self.params_buf.into(),
+                params: self.params_buf.at(offset),
                 cells: self.cells_buf.into(),
             },
         );
-        encoder.draw(0, 3, 0, 1);
+        encoder.draw(0, 6, 0, 1);
     }
 
     pub fn destroy(mut self, context: &gpu::Context) {
