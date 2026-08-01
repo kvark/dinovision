@@ -36,6 +36,10 @@ use crate::dinov3::Config;
 
 /// Channel widths after each upsampling stage, from the feature grid up.
 pub const STAGES: [usize; 4] = [256, 128, 64, 32];
+/// How many of the early stages get a second convolution. Seams originate
+/// at the patch grid, so blending earns its cost at low resolution and
+/// mostly smooths detail away at high resolution.
+pub const BLEND_STAGES: usize = 2;
 /// Channels per group in the group norms.
 const GROUP_SIZE: usize = 16;
 const EPS: f32 = 1e-5;
@@ -44,10 +48,11 @@ const EPS: f32 = 1e-5;
 pub fn parameter_count(config: &Config) -> usize {
     let mut total = 0;
     let mut in_c = config.hidden_size;
-    for &out_c in &STAGES {
-        // Two convolutions per stage, each with bias and a group norm.
+    for (i, &out_c) in STAGES.iter().enumerate() {
         total += out_c * in_c * 9 + out_c + out_c * 2;
-        total += out_c * out_c * 9 + out_c + out_c * 2;
+        if i < BLEND_STAGES {
+            total += out_c * out_c * 9 + out_c + out_c * 2;
+        }
         in_c = out_c;
     }
     total += 3 * in_c * 9 + 3; // final projection to RGB
@@ -100,13 +105,24 @@ pub fn build_decoder(g: &mut Graph, config: &Config, features: NodeId, batch: us
 
     for (i, &out_c) in STAGES.iter().enumerate() {
         x = block(g, x, &format!("dec.{i}"), batch, in_c, out_c, hw);
-        // A second convolution at the same resolution. The decoder's input
-        // is piecewise constant — one feature vector per 16×16 patch — so
-        // the seams between patches are only hidden if the receptive field
-        // is wide enough to mix across them. One 3×3 per scale is not: it
-        // reaches a single neighbouring cell, and the patch grid stays
-        // visible as tiling in the output.
-        x = block(g, x, &format!("dec.{i}b"), batch, out_c, out_c, hw);
+        // A second convolution, but only where it pays for itself.
+        //
+        // The seams come from the input being piecewise constant — one
+        // feature vector per 16×16 patch — so hiding them needs a receptive
+        // field wide enough to mix across cells, and one 3×3 per scale
+        // reaches only a single neighbour. Doing that at *every* scale
+        // removed the tiling but doubled the decoder, and the decoder is
+        // ~40% of the frame on device.
+        //
+        // Each stage halves the channels and doubles the resolution, so all
+        // four second convolutions cost the same. The early ones are where
+        // patch boundaries actually live; by 56² and beyond the grid has
+        // already been blended and the extra pass mostly smooths detail
+        // away. Keeping the first two buys the seam repair for half the
+        // price.
+        if i < BLEND_STAGES {
+            x = block(g, x, &format!("dec.{i}b"), batch, out_c, out_c, hw);
+        }
         x = g.upsample_2x(x, batch as u32, out_c as u32, hw as u32, hw as u32);
         hw *= 2;
         in_c = out_c;
