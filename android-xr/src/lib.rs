@@ -101,6 +101,19 @@ const CAPTURE_DIR: &str = "/sdcard/Android/data/rust.dinovision_xr/files/capture
 const CAPTURE_LIMIT: usize = 1500;
 const CAPTURE_STRIDE: u64 = 8;
 
+/// Run one camera and one roundtrip, shown to both eyes:
+///
+/// ```text
+/// adb shell touch /data/local/tmp/dinovision/mono
+/// ```
+///
+/// Halves the work, since encoder and decoder both run once instead of
+/// twice, and roughly doubles the update rate. The cost is that the right
+/// eye sees the world from the left camera's position, so there is no
+/// stereo depth — worth it when the question is latency rather than
+/// whether the roundtrip fuses.
+const MONO_PATH: &str = "/data/local/tmp/dinovision/mono";
+
 /// How far each new result moves the displayed image. 1.0 shows the raw
 /// result and flickers; lower is steadier but lags. At ~12 Hz inference,
 /// 0.35 settles within a few frames while killing most of the jitter.
@@ -291,11 +304,20 @@ impl App {
         // monocular, and would look flat and offset no matter how good the
         // reconstruction is.
         let chunks = read_chunks();
+        let mono = std::path::Path::new(MONO_PATH).exists();
+        if mono {
+            info!("monocular: one camera and one roundtrip for both eyes");
+        }
+        let wanted: &[dinovision::camera::Eye] = if mono {
+            &[dinovision::camera::Eye::Left]
+        } else {
+            &[
+                dinovision::camera::Eye::Left,
+                dinovision::camera::Eye::Right,
+            ]
+        };
         let mut sources: Vec<(dinovision::camera::Eye, Box<dyn FrameSource>)> = Vec::new();
-        for eye in [
-            dinovision::camera::Eye::Left,
-            dinovision::camera::Eye::Right,
-        ] {
+        for &eye in wanted {
             match dinovision::camera::PassthroughCamera::new(config.image_size, eye, CAPTURE_SIZE)
             {
                 Ok(camera) => {

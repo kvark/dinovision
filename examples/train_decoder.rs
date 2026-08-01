@@ -241,7 +241,24 @@ fn main() {
         gpu: Some(gpu),
         ..Default::default()
     });
-    init_parameters(&mut session, &g);
+    // `DINOVISION_INIT=decoder.bin` continues from existing weights instead
+    // of starting over. Necessary when adapting to a few hundred captured
+    // frames: 2M parameters trained from scratch on that much data would
+    // simply memorise it, where fine-tuning shifts an already-general
+    // decoder onto the new distribution.
+    match std::env::var("DINOVISION_INIT") {
+        Ok(path) => {
+            let path = PathBuf::from(path);
+            match decoder::load_parameters(&mut session, &g, &path) {
+                Ok(()) => log::info!("fine-tuning from {}", path.display()),
+                Err(e) => {
+                    log::warn!("could not load {} ({e}); starting fresh", path.display());
+                    init_parameters(&mut session, &g);
+                }
+            }
+        }
+        Err(_) => init_parameters(&mut session, &g),
+    }
     session.set_adam(2e-3, 0.9, 0.999, 1e-8);
     log::info!(
         "training {} decoder parameters for {steps} steps, batch {BATCH}, encoder depth {layers}",
