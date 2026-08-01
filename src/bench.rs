@@ -162,6 +162,51 @@ pub fn matmul_throughput(
     )
 }
 
+/// Sweep matmul shapes to find what the kernel is actually short of.
+///
+/// The encoder runs at ~67 GFLOP/s on device and an isolated matmul at its
+/// own shapes reaches ~120, but the same register-tiled kernel only reaches
+/// ~12% of peak on a desktop GPU too. An inefficiency that follows the
+/// kernel across two unrelated architectures is not an ALU-rate problem,
+/// which is what would have made f16 arithmetic worth writing. So measure
+/// the three things that could be costing the rest, each isolated:
+///
+/// * **Tail waste.** `m` is 201 — 196 patches, CLS, 4 registers — against
+///   `BM = 64`, so the last tile row is 9/64 useful and 21% of every
+///   dispatch is padding. Padding `m` to 256 does 27% more arithmetic; if
+///   the wall time does not move, we were paying for it already.
+/// * **Occupancy.** Tiles are 64×64 with `KTILE = 32`, so a workgroup holds
+///   16.4 KB of shared memory and few stay resident. Widening `n` at fixed
+///   cost per workgroup raises the workgroup count; if throughput climbs
+///   with it, the device is starved rather than saturated. This is also the
+///   one thing f16 would genuinely fix, by halving the LDS footprint.
+/// * **Prologue cost.** `k = 384` is 12 k-tiles, so the per-tile load and
+///   double barrier amortize over very few iterations. Deepening `k` at the
+///   same output size isolates that.
+///
+/// The large square shapes at the end give the kernel's ceiling with every
+/// one of those effects removed, which is the number f16 arithmetic would
+/// have to improve on to be worth the work.
+pub fn matmul_shapes(gpu: Arc<blade_graphics::Context>, iters: usize) -> Vec<Timing> {
+    let mut results = Vec::new();
+    for (m, k, n, note) in [
+        (201, 384, 1536, "encoder MLP up, as it runs"),
+        (256, 384, 1536, "m padded to a whole tile: +27% MACs"),
+        (201, 384, 384, "24 workgroups"),
+        (201, 384, 1536, "96 workgroups"),
+        (201, 384, 6144, "384 workgroups"),
+        (201, 1536, 1536, "4x the k-tiles per workgroup"),
+        (512, 512, 512, "square, no tail"),
+        (1024, 1024, 1024, "square, no tail"),
+        (2048, 2048, 2048, "square, kernel ceiling"),
+    ] {
+        let t = matmul_throughput(gpu.clone(), m, k, n, iters);
+        log::info!("{t}   ({note})");
+        results.push(t);
+    }
+    results
+}
+
 /// Build an encoder session on the shared context.
 ///
 /// Weights are left to the caller: [`crate::weights::load_encoder`] for
