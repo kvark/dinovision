@@ -82,8 +82,16 @@ const RAW_CAMERA_PATH: &str = "/data/local/tmp/dinovision/raw_camera";
 /// monochrome frames. That mismatch is the most likely single cause of poor
 /// reconstruction on the headset, and no amount of architecture work
 /// addresses it — the model has to see the distribution it will be used on.
+/// The flag is read from `/data/local/tmp` — apps may read there — but the
+/// frames go to the app's own external directory. SELinux forbids an
+/// `untrusted_app` writing to `shell_data_file` no matter how permissive
+/// the mode bits look:
+///
+/// ```text
+/// avc: denied { write } … tcontext=u:object_r:shell_data_file
+/// ```
 const CAPTURE_FLAG_PATH: &str = "/data/local/tmp/dinovision/capture";
-const CAPTURE_DIR: &str = "/data/local/tmp/dinovision/captures";
+const CAPTURE_DIR: &str = "/sdcard/Android/data/rust.dinovision_xr/files/captures";
 
 /// Frames to keep, and how many to skip between them.
 ///
