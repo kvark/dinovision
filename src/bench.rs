@@ -204,6 +204,26 @@ pub fn matmul_shapes(gpu: Arc<blade_graphics::Context>, iters: usize) -> Vec<Tim
         log::info!("{t}   ({note})");
         results.push(t);
     }
+
+    // Cash in the tail waste. Every token-major matmul has `m = tokens`, and
+    // 201 tokens occupy four 64-row tiles — 256 rows, of which 55 are
+    // padding we already pay for. A 240² input gives a 15×15 grid, so 225
+    // patches plus 5 prefix tokens is 230 rows: still four tiles, still the
+    // same dispatch, but 15% more spatial resolution reaching the decoder.
+    //
+    // Not entirely free — attention scores are O(tokens²) and they are ~8%
+    // of the layer — so measure it rather than assert it.
+    // 224 twice, bracketing 240. The Adreno's first measurement in a session
+    // runs at less than half the rate of its fifth — clocks ramp — so a
+    // straight A-then-B comparison credits B for the warm-up. If both 224s
+    // agree, the ramp is done and the middle number means something.
+    for size in [224, 240, 224] {
+        let c = Config::vits16().at_resolution(size).with_layers(3);
+        let mut t = encoder_forward(gpu.clone(), &c, iters);
+        t.label = format!("dinov3 @{size} 3L");
+        log::info!("{t}   (grid {}x{}, {} tokens)", c.grid(), c.grid(), c.num_tokens());
+        results.push(t);
+    }
     results
 }
 

@@ -6,10 +6,11 @@
 //! interpretable rather than just small.
 //!
 //! ```text
-//! cargo run --release --example bench -- [iters] [shapes]
+//! cargo run --release --example bench -- [iters]
+//! DINOVISION_BENCH=shapes cargo run --release --example bench -- [iters]
 //! ```
 //!
-//! With `shapes`, runs only the matmul shape sweep — the diagnostic for
+//! With `DINOVISION_BENCH=shapes`, runs only the matmul shape sweep — the diagnostic for
 //! what the register-tiled kernel is short of. It takes a couple of minutes
 //! instead of the full suite's twenty, which matters when the target is a
 //! headset on a flaky wireless adb link.
@@ -21,7 +22,11 @@ fn main() {
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(20);
-    let shapes_only = std::env::args().any(|a| a == "shapes");
+    // Selected by environment, not by argument: `std::env::args()` does not
+    // survive the trip to an adb shell on Horizon OS, and silently running
+    // the wrong benchmark is worse than an ugly interface. `RUST_LOG`
+    // already proves the environment arrives intact.
+    let shapes_only = std::env::var("DINOVISION_BENCH").as_deref() == Ok("shapes");
 
     let gpu = dinovision::init_context(None).expect("failed to initialize GPU context");
     let results = if shapes_only {
