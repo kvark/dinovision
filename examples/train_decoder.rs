@@ -46,7 +46,7 @@ fn find_images(root: &Path, limit: usize) -> Vec<PathBuf> {
                 stack.push(path);
             } else if matches!(
                 path.extension().and_then(|e| e.to_str()),
-                Some("JPEG" | "jpeg" | "jpg" | "png")
+                Some("JPEG" | "jpeg" | "jpg" | "png" | "rgb")
             ) {
                 here.push(path);
             }
@@ -70,6 +70,30 @@ fn find_images(root: &Path, limit: usize) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// Load a frame, whether it is a photograph or a raw camera dump.
+///
+/// `.rgb` files come straight off the headset via the app's capture mode:
+/// interleaved RGB8, already at the encoder's resolution and already
+/// through the same YUV conversion and resampling the live path uses. They
+/// need no decoding or cropping, and going through the image loader would
+/// only risk applying a different resize than the one the device applies.
+fn load_frame(path: &Path, size: u32) -> Option<Vec<u8>> {
+    if path.extension().and_then(|e| e.to_str()) == Some("rgb") {
+        let bytes = std::fs::read(path).ok()?;
+        let expected = (size * size * 3) as usize;
+        if bytes.len() != expected {
+            log::warn!(
+                "{}: {} bytes, expected {expected} — captured at a different resolution?",
+                path.display(),
+                bytes.len()
+            );
+            return None;
+        }
+        return Some(bytes);
+    }
+    load_rgb(path, size)
 }
 
 /// Load an image, centre-crop to square, resize to `size`, return
@@ -169,7 +193,7 @@ fn main() {
     let mut kept = 0usize;
     let mut scratch = vec![0.0f32; config.num_tokens() * config.hidden_size];
     for (i, path) in paths.iter().enumerate() {
-        let Some(rgb) = load_rgb(path, config.image_size as u32) else {
+        let Some(rgb) = load_frame(path, config.image_size as u32) else {
             continue;
         };
         let patches = dinovision::preprocess::patches_from_rgb8(&rgb, &config);

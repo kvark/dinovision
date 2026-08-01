@@ -68,6 +68,31 @@ const CAPTURE_SIZE: (i32, i32) = (1280, 960);
 /// ```
 const RAW_CAMERA_PATH: &str = "/data/local/tmp/dinovision/raw_camera";
 
+/// Dump camera frames to disk for retraining, one raw RGB file each:
+///
+/// ```text
+/// adb shell mkdir -p /data/local/tmp/dinovision/captures
+/// adb shell touch /data/local/tmp/dinovision/capture
+/// # …wear the headset and look around…
+/// adb pull /data/local/tmp/dinovision/captures
+/// ```
+///
+/// The decoder has only ever been trained on clean, well-lit colour
+/// photographs, while these cameras produce noisy, wide-angle, nearly
+/// monochrome frames. That mismatch is the most likely single cause of poor
+/// reconstruction on the headset, and no amount of architecture work
+/// addresses it — the model has to see the distribution it will be used on.
+const CAPTURE_FLAG_PATH: &str = "/data/local/tmp/dinovision/capture";
+const CAPTURE_DIR: &str = "/data/local/tmp/dinovision/captures";
+
+/// Frames to keep, and how many to skip between them.
+///
+/// Consecutive frames of a barely-moving head are near-duplicates and teach
+/// almost nothing, so sampling sparsely buys far more variety per byte. At
+/// 224² RGB a frame is 150 KB, so this caps the dump around 225 MB.
+const CAPTURE_LIMIT: usize = 1500;
+const CAPTURE_STRIDE: u64 = 8;
+
 /// How far each new result moves the displayed image. 1.0 shows the raw
 /// result and flickers; lower is steadier but lags. At ~12 Hz inference,
 /// 0.35 settles within a few frames while killing most of the jitter.
@@ -197,6 +222,10 @@ struct App {
     /// Tangent of the image half-angle, per axis. See [`HALF_FOV_PATH`].
     camera_half_tan: Option<[f32; 2]>,
     logged_fov: bool,
+    /// Frames written so far, and the counter that strides between them.
+    captured: usize,
+    capture_tick: u64,
+    capturing: bool,
     /// Head orientation from the previous frame. Used when submitting, so
     /// it is one frame stale — around 10 ms against the 100 ms the
     /// inference itself takes, which is the lag that actually matters.
@@ -323,6 +352,16 @@ impl App {
             raw_camera,
             raw_scratch: Vec::new(),
             last_head: None,
+            captured: 0,
+            capture_tick: 0,
+            capturing: {
+                let on = std::path::Path::new(CAPTURE_FLAG_PATH).exists();
+                if on {
+                    let _ = std::fs::create_dir_all(CAPTURE_DIR);
+                    info!("capturing frames to {CAPTURE_DIR}");
+                }
+                on
+            },
             camera_half_tan: read_half_fov().map(|v| {
                 let t = v.tan();
                 let aspect = CAPTURE_SIZE.0 as f32 / CAPTURE_SIZE.1 as f32;
@@ -371,6 +410,31 @@ impl App {
         let raw = self.raw_camera;
         let config = self.config.clone();
         let head = self.last_head;
+
+        // Snapshot frames for retraining, from the first eye only — the two
+        // cameras see nearly the same scene, so the second would mostly
+        // duplicate the first.
+        if self.capturing && self.captured < CAPTURE_LIMIT {
+            self.capture_tick += 1;
+            if self.capture_tick.is_multiple_of(CAPTURE_STRIDE)
+                && let Some(pipeline) = self.eyes.first_mut()
+                && let Some(rgb) = pipeline.source.next_frame()
+            {
+                let path = format!("{CAPTURE_DIR}/{:05}.rgb", self.captured);
+                match std::fs::write(&path, rgb) {
+                    Ok(()) => {
+                        self.captured += 1;
+                        if self.captured.is_multiple_of(100) {
+                            info!("captured {} / {CAPTURE_LIMIT} frames", self.captured);
+                        }
+                    }
+                    Err(e) => {
+                        warn!("capture failed ({e}); stopping");
+                        self.capturing = false;
+                    }
+                }
+            }
+        }
         for pipeline in &mut self.eyes {
             // Keep each worker fed. They report not-ready while busy, and
             // frames offered meanwhile are dropped rather than queued — a
