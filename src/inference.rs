@@ -3,11 +3,10 @@
 //!
 //! # Why a thread at all
 //!
-//! The encoder is expected to take 40–60 ms on a Quest 3 while the
-//! compositor wants a frame every 13.9 ms. Running inference inline would
-//! put the render loop on the encoder's cadence, which is uncomfortable at
-//! best. Instead the renderer runs free, always drawing the most recent
-//! completed result, and inference lands whenever it lands.
+//! Inference is slower than the display cadence on the target headset.
+//! Running it inline would put the render loop on the model's cadence.
+//! Instead the renderer runs free, always drawing the most recent completed
+//! result, and inference lands whenever it lands.
 //!
 //! # Why the worker builds its own session
 //!
@@ -21,10 +20,9 @@
 //! Both threads submit to the same Vulkan queue, which blade guards with a
 //! mutex. A long compute submission can still delay the render submission
 //! queued behind it — threading decouples *CPU* orchestration, not GPU
-//! occupancy. Whether that shows up as dropped frames is exactly what the
-//! on-device numbers will reveal; if it does, the fix is splitting the plan
-//! across frames, which needs meganeura to grow partial execution
-//! (`step()` currently submits every dispatch in one go).
+//! occupancy. Meganeura can split a plan into several queue submissions so
+//! graphics has opportunities to interleave; DinoVision's live device sweep
+//! measures the isolated cost and render/update tradeoff of that control.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -236,9 +234,8 @@ fn worker_main(
         build_start.elapsed().as_secs_f64()
     );
 
-    // Hand the queue back periodically so the renderer can get a frame in.
-    // One long submission is faster in isolation but starves everything
-    // else sharing the device.
+    // Multiple submissions create opportunities for the renderer to
+    // interleave at the cost of extra queue-submit overhead.
     session.set_submission_chunks(submission_chunks);
 
     match weights {

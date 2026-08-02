@@ -3,8 +3,8 @@
 //! Renders the DINO feature view to both eyes at the headset's refresh
 //! rate, while inference runs on a worker thread at whatever rate it can
 //! manage. The renderer never waits for the encoder: it draws the most
-//! recent completed grid, so a 40 ms inference does not become a 40 ms
-//! frame.
+//! recent completed grid, so a long inference does not become a synchronous
+//! render-frame wait.
 //!
 //! ```text
 //! cargo apk run --manifest-path android-xr/Cargo.toml --release --no-logcat
@@ -25,7 +25,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use blade_graphics as gpu;
 use dinovision::dinov3::Config;
@@ -50,12 +50,8 @@ const DECODER_PATH: &str = "/data/local/tmp/dinovision/decoder.bin";
 
 /// Encoder depth used with the decoder.
 ///
-/// Measured: against a 3-layer encoder the decoder reconstructs at 20.94 dB
-/// versus 19.82 dB against the full 12, and the encoder runs 3.69× faster
-/// (37.9 ms against 139.7 ms on this device). The deep layers build semantic
-/// invariance by discarding colour and texture, which is exactly what a
-/// reconstruction needs back. The decoder weights are trained for this depth
-/// and are not valid at any other.
+/// The published decoder is trained against this depth and is not valid at
+/// any other. Depth is an artifact property, not a runtime quality switch.
 const RECONSTRUCTION_LAYERS: usize = 3;
 
 const CAPTURE_SIZE: (i32, i32) = (1280, 960);
@@ -71,10 +67,9 @@ const RAW_CAMERA_PATH: &str = "/data/local/tmp/dinovision/raw_camera";
 /// Dump camera frames to disk for retraining, one raw RGB file each:
 ///
 /// ```text
-/// adb shell mkdir -p /data/local/tmp/dinovision/captures
-/// adb shell touch /data/local/tmp/dinovision/capture
+/// adb shell "echo room-a-01 > /data/local/tmp/dinovision/capture"
 /// # …wear the headset and look around…
-/// adb pull /data/local/tmp/dinovision/captures
+/// adb pull /sdcard/Android/data/rust.dinovision_xr/files/captures/room-a-01
 /// ```
 ///
 /// The decoder has only ever been trained on clean, well-lit colour
@@ -91,7 +86,51 @@ const RAW_CAMERA_PATH: &str = "/data/local/tmp/dinovision/raw_camera";
 /// avc: denied { write } … tcontext=u:object_r:shell_data_file
 /// ```
 const CAPTURE_FLAG_PATH: &str = "/data/local/tmp/dinovision/capture";
-const CAPTURE_DIR: &str = "/sdcard/Android/data/rust.dinovision_xr/files/captures";
+const CAPTURE_DIR_BASE: &str = "/sdcard/Android/data/rust.dinovision_xr/files/captures";
+
+fn capture_directory() -> Option<String> {
+    if !std::path::Path::new(CAPTURE_FLAG_PATH).exists() {
+        return None;
+    }
+    let requested = std::fs::read_to_string(CAPTURE_FLAG_PATH).unwrap_or_default();
+    let requested = requested.trim();
+    let session = if requested.is_empty() {
+        format!(
+            "session-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+        )
+    } else if requested
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        requested.to_string()
+    } else {
+        warn!("invalid capture session {requested:?}; use only ASCII letters, digits, '-' and '_'");
+        return None;
+    };
+    let directory = format!("{CAPTURE_DIR_BASE}/{session}");
+    if std::fs::read_dir(&directory)
+        .ok()
+        .and_then(|mut entries| entries.next())
+        .is_some()
+    {
+        warn!("capture session directory is not empty; refusing to overwrite {directory}");
+        return None;
+    }
+    match std::fs::create_dir_all(&directory) {
+        Ok(()) => {
+            info!("capturing session {session:?} to {directory}");
+            Some(directory)
+        }
+        Err(error) => {
+            warn!("could not create capture session directory {directory}: {error}");
+            None
+        }
+    }
+}
 
 /// Frames to keep, and how many to skip between them.
 ///
@@ -107,16 +146,13 @@ const CAPTURE_STRIDE: u64 = 8;
 /// adb shell touch /data/local/tmp/dinovision/mono
 /// ```
 ///
-/// Halves the work, since encoder and decoder both run once instead of
-/// twice, and roughly doubles the update rate. The cost is that the right
-/// eye sees the world from the left camera's position, so there is no
-/// stereo depth — worth it when the question is latency rather than
-/// whether the roundtrip fuses.
+/// Uses one encoder/decoder worker instead of two. The cost is that the
+/// right eye sees the world from the left camera's position, so there is no
+/// stereo depth. Paper runs remove this toggle and use two workers.
 const MONO_PATH: &str = "/data/local/tmp/dinovision/mono";
 
-/// How far each new result moves the displayed image. 1.0 shows the raw
-/// result and flickers; lower is steadier but lags. At ~12 Hz inference,
-/// 0.35 settles within a few frames while killing most of the jitter.
+/// How far each new result moves the displayed image. 1.0 shows each result
+/// directly; lower values trade update responsiveness for temporal smoothing.
 const SMOOTHING: f32 = 0.35;
 
 /// Optional override for the camera image's vertical half-angle, in
@@ -152,22 +188,18 @@ fn read_half_fov() -> Option<f32> {
 /// adb shell "echo 300 > /data/local/tmp/dinovision/inference_interval_ms"
 /// ```
 ///
-/// Inference and rendering share one Vulkan queue, so a long compute
-/// submission delays the frame queued behind it. Left unthrottled the
-/// worker resubmits the instant it finishes, so the GPU is never free and
-/// the render loop is dragged down to the encoder's cadence. Raising this
-/// trades feature-update rate for frame rate. A very large value disables
-/// inference entirely, which is how the renderer's standalone cost is
-/// measured.
+/// Inference and rendering share one Vulkan queue. Left unthrottled, each
+/// worker resubmits as soon as it completes. Raising this interval lowers
+/// inference duty cycle; the paper sweep fixes it at zero and varies only
+/// submission chunking.
 const INTERVAL_PATH: &str = "/data/local/tmp/dinovision/inference_interval_ms";
 
 /// How many submissions the encoder is split across, same override
 /// mechanism as the interval.
 const CHUNKS_PATH: &str = "/data/local/tmp/dinovision/submission_chunks";
 
-/// One chunk per transformer layer, roughly. At ~135 ms for the whole
-/// encoder that is ~11 ms of queue occupancy at a time, which fits inside a
-/// 90 Hz frame budget instead of blowing through eleven of them.
+/// Interactive default. The paper harness overrides this and sweeps every
+/// declared chunk cell in a precommitted non-monotonic order.
 const DEFAULT_CHUNKS: usize = 12;
 
 fn read_chunks() -> usize {
@@ -179,19 +211,8 @@ fn read_chunks() -> usize {
     n
 }
 
-/// Measured on a Quest 3S at 224², where the encoder takes ~135 ms:
-///
-/// | interval | render | inference |
-/// |---------:|-------:|----------:|
-/// |      off |  90 Hz |         — |
-/// |   500 ms |  67 Hz |    2.0 Hz |
-/// |   250 ms |  27 Hz |    3.7 Hz |
-/// |        0 |  15 Hz |    7.6 Hz |
-///
-/// Render rate tracks `(1 - duty cycle) × 90 Hz` fairly closely, which is
-/// the whole story: throttling does not avoid the stall, it just chooses
-/// how often to pay it. 500 ms keeps rendering comfortable, and the view
-/// is nearly static anyway.
+/// Conservative interactive default. Audited co-tenancy runs override it
+/// explicitly and record the selected value in every JSON window.
 const DEFAULT_INTERVAL_MS: u64 = 500;
 
 fn read_interval() -> Duration {
@@ -233,9 +254,15 @@ struct App {
     config: Config,
     frames: u64,
     last_report: Instant,
-    inference_count: u64,
+    /// Completed results per eye pipeline in the current reporting window.
+    /// Keeping these separate avoids calling two asynchronous eye updates a
+    /// single "inference Hz" figure.
+    inference_counts: Vec<u64>,
+    /// Wall latency for every completed worker result in the current window.
+    inference_latencies_ms: Vec<Vec<f64>>,
     /// Minimum gap between inference submissions. See [`INTERVAL_PATH`].
     interval: Duration,
+    submission_chunks: usize,
     camera_active: bool,
     /// Bypass inference and show the camera frame. See [`RAW_CAMERA_PATH`].
     raw_camera: bool,
@@ -247,9 +274,9 @@ struct App {
     captured: usize,
     capture_tick: u64,
     capturing: bool,
+    capture_dir: Option<String>,
     /// Head orientation from the previous frame. Used when submitting, so
-    /// it is one frame stale — around 10 ms against the 100 ms the
-    /// inference itself takes, which is the lag that actually matters.
+    /// it is one render frame stale in addition to inference latency.
     last_head: Option<[f32; 4]>,
 }
 
@@ -266,7 +293,11 @@ impl App {
             info!("reconstructing with {}", decoder_path.display());
             let config = config.with_layers(RECONSTRUCTION_LAYERS);
             let grid = config.image_size;
-            (config, inference::Display::Reconstruction(decoder_path), grid)
+            (
+                config,
+                inference::Display::Reconstruction(decoder_path),
+                grid,
+            )
         } else {
             let grid = config.grid();
             (config, inference::Display::PcaColour, grid)
@@ -318,8 +349,7 @@ impl App {
         };
         let mut sources: Vec<(dinovision::camera::Eye, Box<dyn FrameSource>)> = Vec::new();
         for &eye in wanted {
-            match dinovision::camera::PassthroughCamera::new(config.image_size, eye, CAPTURE_SIZE)
-            {
+            match dinovision::camera::PassthroughCamera::new(config.image_size, eye, CAPTURE_SIZE) {
                 Ok(camera) => {
                     info!("{eye:?} camera open");
                     sources.push((eye, Box::new(camera)));
@@ -367,31 +397,34 @@ impl App {
         info!(
             "{} eye pipeline(s) — {}",
             eyes.len(),
-            if eyes.len() > 1 { "stereo" } else { "monocular" }
+            if eyes.len() > 1 {
+                "stereo"
+            } else {
+                "monocular"
+            }
         );
+        let eye_count = eyes.len();
+        let interval = read_interval();
 
+        let capture_dir = capture_directory();
         Self {
             surface,
             eyes,
             config,
             frames: 0,
             last_report: Instant::now(),
-            inference_count: 0,
-            interval: read_interval(),
+            inference_counts: vec![0; eye_count],
+            inference_latencies_ms: vec![Vec::new(); eye_count],
+            interval,
+            submission_chunks: chunks,
             camera_active: true,
             raw_camera,
             raw_scratch: Vec::new(),
             last_head: None,
             captured: 0,
             capture_tick: 0,
-            capturing: {
-                let on = std::path::Path::new(CAPTURE_FLAG_PATH).exists();
-                if on {
-                    let _ = std::fs::create_dir_all(CAPTURE_DIR);
-                    info!("capturing frames to {CAPTURE_DIR}");
-                }
-                on
-            },
+            capturing: capture_dir.is_some(),
+            capture_dir,
             camera_half_tan: read_half_fov().map(|v| {
                 let t = v.tan();
                 let aspect = CAPTURE_SIZE.0 as f32 / CAPTURE_SIZE.1 as f32;
@@ -416,11 +449,7 @@ impl App {
         let size = self.config.image_size;
         for pipeline in &mut self.eyes {
             if active {
-                match dinovision::camera::PassthroughCamera::new(
-                    size,
-                    pipeline.eye,
-                    CAPTURE_SIZE,
-                ) {
+                match dinovision::camera::PassthroughCamera::new(size, pipeline.eye, CAPTURE_SIZE) {
                     Ok(camera) => {
                         info!("{:?} camera reacquired on focus", pipeline.eye);
                         pipeline.source = Box::new(camera);
@@ -450,7 +479,11 @@ impl App {
                 && let Some(pipeline) = self.eyes.first_mut()
                 && let Some(rgb) = pipeline.source.next_frame()
             {
-                let path = format!("{CAPTURE_DIR}/{:05}.rgb", self.captured);
+                let path = format!(
+                    "{}/{:05}.rgb",
+                    self.capture_dir.as_deref().expect("capture directory"),
+                    self.captured
+                );
                 match std::fs::write(&path, rgb) {
                     Ok(()) => {
                         self.captured += 1;
@@ -465,7 +498,21 @@ impl App {
                 }
             }
         }
-        for pipeline in &mut self.eyes {
+        for (pipeline_index, pipeline) in self.eyes.iter_mut().enumerate() {
+            if raw {
+                // Straight to the display, no model in the way, for judging
+                // geometry and render submission rate separately from the
+                // network. Keep this before worker submission: "raw" must
+                // not leave hidden inference contending for the same queue.
+                if let Some(rgb) = pipeline.source.next_frame() {
+                    self.raw_scratch.clear();
+                    self.raw_scratch
+                        .extend(rgb.iter().map(|&b| b as f32 / 255.0));
+                    pipeline.view.upload(context, &self.raw_scratch);
+                }
+                continue;
+            }
+
             // Keep each worker fed. They report not-ready while busy, and
             // frames offered meanwhile are dropped rather than queued — a
             // queued frame would be stale by the time it ran.
@@ -480,18 +527,6 @@ impl App {
                     // can be put back in the world where it was seen.
                     pipeline.pending_orientation = head;
                 }
-            }
-
-            if raw {
-                // Straight to the display, no model in the way, for judging
-                // geometry separately from anything the network does.
-                if let Some(rgb) = pipeline.source.next_frame() {
-                    self.raw_scratch.clear();
-                    self.raw_scratch
-                        .extend(rgb.iter().map(|&b| b as f32 / 255.0));
-                    pipeline.view.upload(context, &self.raw_scratch);
-                }
-                continue;
             }
 
             let generation = pipeline.worker.generation();
@@ -514,7 +549,8 @@ impl App {
                 pipeline.view.upload(context, &pipeline.smoothed);
                 pipeline.last_shown = generation;
                 pipeline.shown_orientation = pipeline.pending_orientation;
-                self.inference_count += 1;
+                self.inference_counts[pipeline_index] += 1;
+                self.inference_latencies_ms[pipeline_index].push(grid.latency_ms);
             }
         }
 
@@ -585,23 +621,24 @@ impl App {
                 // limit of roughly 1 deg. It reads exactly as "the object
                 // is further left in my left eye" and it cannot converge.
                 match self.camera_half_tan {
-                    Some(half_tan) => {
-                        dinovision::render::EyeTransform::for_eye(fov, half_tan)
-                    }
+                    Some(half_tan) => dinovision::render::EyeTransform::for_eye(fov, half_tan),
                     None => dinovision::render::EyeTransform::filling_at(fov, centre),
                 },
             );
 
-            let mut pass = encoder.render("eye", gpu::RenderTargetSet {
-                colors: &[gpu::RenderTarget {
-                    view: frame.xr_texture_view(eye),
-                    // The view covers every pixel, so clearing would only
-                    // be wasted bandwidth on a tiler.
-                    init_op: gpu::InitOp::Clear(gpu::TextureColor::OpaqueBlack),
-                    finish_op: gpu::FinishOp::Store,
-                }],
-                depth_stencil: None,
-            });
+            let mut pass = encoder.render(
+                "eye",
+                gpu::RenderTargetSet {
+                    colors: &[gpu::RenderTarget {
+                        view: frame.xr_texture_view(eye),
+                        // The view covers every pixel, so clearing would only
+                        // be wasted bandwidth on a tiler.
+                        init_op: gpu::InitOp::Clear(gpu::TextureColor::OpaqueBlack),
+                        finish_op: gpu::FinishOp::Store,
+                    }],
+                    depth_stencil: None,
+                },
+            );
             self.eyes[index].view.draw(&mut pass, eye as usize);
         }
 
@@ -611,19 +648,70 @@ impl App {
 
         if self.last_report.elapsed() >= Duration::from_secs(5) {
             let secs = self.last_report.elapsed().as_secs_f64();
-            let latency = self.eyes[0]
-                .worker
-                .latest()
-                .map(|g| g.latency_ms)
-                .unwrap_or(f64::NAN);
+            let render_hz = self.frames as f64 / secs;
+            let per_eye_hz: Vec<f64> = self
+                .inference_counts
+                .iter()
+                .map(|&count| count as f64 / secs)
+                .collect();
+            // This is the lower eye update rate, not a synchronization claim:
+            // the two cameras and workers are currently independent.
+            let min_eye_hz = per_eye_hz.iter().copied().fold(f64::INFINITY, f64::min);
+            let latencies: Vec<Option<f64>> = self
+                .eyes
+                .iter()
+                .map(|eye| eye.worker.latest().map(|grid| grid.latency_ms))
+                .collect();
             info!(
-                "render {:.1} Hz | inference {:.1} Hz ({:.0} ms/frame)",
-                self.frames as f64 / secs,
-                self.inference_count as f64 / secs,
-                latency,
+                "render {:.1} Hz | per-eye updates {:?} Hz | min-eye {:.1} Hz | worker latency {:?} ms",
+                render_hz, per_eye_hz, min_eye_hz, latencies,
+            );
+            let counts_json = self
+                .inference_counts
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let rates_json = per_eye_hz
+                .iter()
+                .map(|value| format!("{value:.6}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let latency_json = latencies
+                .iter()
+                .map(|value| value.map_or_else(|| "null".into(), |v| format!("{v:.6}")))
+                .collect::<Vec<_>>()
+                .join(",");
+            let latency_samples_json = self
+                .inference_latencies_ms
+                .iter()
+                .map(|samples| {
+                    format!(
+                        "[{}]",
+                        samples
+                            .iter()
+                            .map(|value| format!("{value:.6}"))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            info!(
+                "DINOVISION_APP_JSON {{\"schema_version\":1,\"kind\":\"dinovision_app_window\",\
+                 \"window_seconds\":{secs:.6},\"render_frames\":{},\"render_hz\":{render_hz:.6},\
+                 \"per_eye_update_counts\":[{counts_json}],\"per_eye_update_hz\":[{rates_json}],\
+                 \"min_eye_update_hz\":{min_eye_hz:.6},\"worker_latest_latency_ms\":[{latency_json}],\
+                 \"worker_latency_samples_ms\":[{latency_samples_json}],\"submission_chunks\":{},\
+                 \"inference_interval_ms\":{},\"raw_camera\":{}}}",
+                self.frames,
+                self.submission_chunks,
+                self.interval.as_millis(),
+                self.raw_camera,
             );
             self.frames = 0;
-            self.inference_count = 0;
+            self.inference_counts.fill(0);
+            self.inference_latencies_ms.iter_mut().for_each(Vec::clear);
             self.last_report = Instant::now();
         }
     }
@@ -707,10 +795,7 @@ pub fn main() {
     let info = context.device_information();
     info!("GPU: {} ({})", info.device_name, info.driver_name);
 
-    // 224, measured. Desktop suggested 256 was nearly free (+15% time for
-    // +30% tokens) because it was dispatch-bound there. On the Adreno it is
-    // compute-bound, and 256 costs +51% — 85 ms versus 130 ms — for one
-    // extra row and column of features. Not worth it.
+    // The published decoder and correctness manifest are fixed at 224.
     let config = Config::vits16().at_resolution(224);
 
     let mut encoder = context.create_command_encoder(gpu::CommandEncoderDesc {

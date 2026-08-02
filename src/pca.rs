@@ -185,11 +185,11 @@ impl Basis {
     /// over every token.
     pub fn bias_vector(&self) -> Vec<f32> {
         let mut b = [0.0f32; COMPONENTS];
-        for c in 0..COMPONENTS {
+        for (c, value) in b.iter_mut().enumerate() {
             let dot: f32 = (0..self.dim)
                 .map(|d| self.mean[d] * self.components[c * self.dim + d])
                 .sum();
-            b[c] = self.offset[c] - dot * self.scale[c];
+            *value = self.offset[c] - dot * self.scale[c];
         }
         b.to_vec()
     }

@@ -8,6 +8,7 @@
 //! ```text
 //! cargo run --release --example bench -- [iters]
 //! DINOVISION_BENCH=shapes cargo run --release --example bench -- [iters]
+//! DINOVISION_BENCH=roundtrip cargo run --release --example bench -- [iters]
 //! ```
 //!
 //! With `DINOVISION_BENCH=shapes`, runs only the matmul shape sweep — the diagnostic for
@@ -26,18 +27,25 @@ fn main() {
     // survive the trip to an adb shell on Horizon OS, and silently running
     // the wrong benchmark is worse than an ugly interface. `RUST_LOG`
     // already proves the environment arrives intact.
-    let shapes_only = std::env::var("DINOVISION_BENCH").as_deref() == Ok("shapes");
+    let suite = std::env::var("DINOVISION_BENCH").unwrap_or_else(|_| "full".to_string());
 
     let gpu = dinovision::init_context(None).expect("failed to initialize GPU context");
-    let results = if shapes_only {
-        dinovision::bench::describe_device(&gpu);
-        dinovision::bench::matmul_shapes(gpu, iters)
-    } else {
-        dinovision::bench::run_all(gpu, iters)
+    let results = match suite.as_str() {
+        "full" => dinovision::bench::run_all(gpu, iters),
+        "shapes" => {
+            dinovision::bench::describe_device(&gpu);
+            dinovision::bench::matmul_shapes(gpu, iters)
+        }
+        "roundtrip" => {
+            dinovision::bench::describe_device(&gpu);
+            dinovision::bench::roundtrip_sweep(gpu, iters)
+        }
+        other => panic!("unknown DINOVISION_BENCH suite {other:?}"),
     };
 
     println!("\n{:-<80}", "");
     for t in &results {
         println!("{t}");
+        println!("DINOVISION_BENCH_JSON {}", t.json_line());
     }
 }

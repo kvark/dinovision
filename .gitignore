@@ -1,10 +1,13 @@
 /target
+/artifacts
 
 # Reference dumps from tools/dump_reference.py — weights and tensor blobs,
 # tens of megabytes, and regenerable.
 /ref
 *.safetensors
 *.bin
+__pycache__/
+*.py[cod]
 
 # Compiled meganeura execution plans
 *.plan
