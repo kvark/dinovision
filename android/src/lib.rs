@@ -57,12 +57,19 @@ fn run() {
         }
     };
 
-    // Fewer iterations than on desktop: thermal throttling on a headset is
-    // real, and the `best_ms` figure is what we care about anyway.
-    let results = dinovision::bench::run_all(gpu, 10);
+    let iters = std::env::var("DINOVISION_ITERS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(20);
+    log::info!(
+        "timing protocol: {} warmups, {iters} retained samples",
+        std::env::var("DINOVISION_WARMUPS").unwrap_or_else(|_| "5".into())
+    );
+    let results = dinovision::bench::run_all(gpu, iters);
 
     log::info!("---- summary ----");
     for t in &results {
         log::info!("{t}");
+        log::info!("DINOVISION_BENCH_JSON {}", t.json_line());
     }
 }

@@ -2,11 +2,9 @@
 //! points.
 //!
 //! The question this exists to answer: the Adreno in a Quest 3 is not
-//! expected to expose `VK_KHR_cooperative_matrix`, so meganeura will fall
-//! back to its register-tiled scalar matmul. Whether the encoder then
-//! lands at 20 ms or 200 ms per frame decides the input resolution, the
-//! inference rate, and whether the render loop has to be decoupled from
-//! inference (it almost certainly does).
+//! expected to expose `VK_KHR_cooperative_matrix`, so meganeura may fall
+//! back to its register-tiled scalar matmul. The resulting sustained time
+//! determines the practical inference rate and co-tenancy pressure.
 //!
 //! Everything here reports achieved GFLOP/s next to the theoretical MAC
 //! count, so a number that looks fast can be checked against what the
@@ -25,18 +23,49 @@ use crate::dinov3::Config;
 #[derive(Debug, Clone)]
 pub struct Timing {
     pub label: String,
-    /// Best observed iteration — the closest thing to the device's real
-    /// capability, least polluted by scheduler noise.
+    /// Minimum retained sample. Useful diagnostically, but not the primary
+    /// result: selecting the minimum biases comparisons on a noisy device.
     pub best_ms: f64,
     pub mean_ms: f64,
+    pub median_ms: f64,
+    pub p25_ms: f64,
+    pub p75_ms: f64,
+    pub max_ms: f64,
+    /// Every retained synchronized wall-time observation.
+    pub samples_ms: Vec<f64>,
     /// Multiply-accumulates per iteration, for the GFLOP/s figure.
     pub macs: u64,
 }
 
 impl Timing {
-    /// Achieved GFLOP/s, counting a multiply-accumulate as two operations.
+    /// Median achieved GFLOP/s, counting a multiply-accumulate as two
+    /// operations.
     pub fn gflops(&self) -> f64 {
-        (self.macs as f64 * 2.0) / (self.best_ms / 1000.0) / 1e9
+        (self.macs as f64 * 2.0) / (self.median_ms / 1000.0) / 1e9
+    }
+
+    /// One self-contained JSON record suitable for retaining from logcat.
+    pub fn json_line(&self) -> String {
+        let label = self.label.replace('\\', "\\\\").replace('"', "\\\"");
+        let samples = self
+            .samples_ms
+            .iter()
+            .map(|v| format!("{v:.6}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "{{\"schema_version\":1,\"kind\":\"dinovision_benchmark\",\
+             \"label\":\"{label}\",\"macs\":{},\"median_ms\":{:.6},\
+             \"p25_ms\":{:.6},\"p75_ms\":{:.6},\"min_ms\":{:.6},\
+             \"max_ms\":{:.6},\"mean_ms\":{:.6},\"samples_ms\":[{samples}]}}",
+            self.macs,
+            self.median_ms,
+            self.p25_ms,
+            self.p75_ms,
+            self.best_ms,
+            self.max_ms,
+            self.mean_ms,
+        )
     }
 }
 
@@ -44,10 +73,13 @@ impl std::fmt::Display for Timing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{:<28} best {:>8.2} ms  mean {:>8.2} ms  {:>7.1} GFLOP/s",
+            "{:<28} median {:>8.2} ms  IQR [{:>7.2}, {:>7.2}]  min/max [{:>7.2}, {:>7.2}]  {:>7.1} GFLOP/s",
             self.label,
+            self.median_ms,
+            self.p25_ms,
+            self.p75_ms,
             self.best_ms,
-            self.mean_ms,
+            self.max_ms,
             self.gflops()
         )
     }
@@ -64,9 +96,7 @@ pub fn describe_device(gpu: &blade_graphics::Context) {
 
     let caps = meganeura::runtime::auto_tune(gpu, 0).coop_caps;
     if caps.f16_tile == 0 && caps.f32_tile == 0 {
-        log::warn!(
-            "coop matrix  : NOT AVAILABLE — expect the register-tiled scalar matmul"
-        );
+        log::warn!("coop matrix  : NOT AVAILABLE — expect the register-tiled scalar matmul");
     } else {
         log::info!(
             "coop matrix  : available (f32 tile {}, f16 tile {})",
@@ -104,26 +134,43 @@ pub fn fill_parameters(session: &mut Session, graph: &Graph) {
 }
 
 pub(crate) fn time_session(session: &mut Session, label: &str, macs: u64, iters: usize) -> Timing {
-    // One untimed run: the first step pays for pipeline warm-up and any
-    // lazily-created resources.
-    session.step();
-    session.wait();
+    // Five is the paper protocol's minimum. The environment override exists
+    // for diagnostic sweeps, and is recorded alongside the raw samples by
+    // the calling artifact script.
+    let warmups = std::env::var("DINOVISION_WARMUPS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(5);
+    for _ in 0..warmups {
+        session.step();
+        session.wait();
+    }
 
-    let mut best = f64::INFINITY;
-    let mut total = 0.0;
-    for _ in 0..iters {
+    let mut samples_ms = Vec::with_capacity(iters.max(1));
+    for _ in 0..iters.max(1) {
         let start = Instant::now();
         session.step();
         session.wait();
-        let ms = start.elapsed().as_secs_f64() * 1000.0;
-        best = best.min(ms);
-        total += ms;
+        samples_ms.push(start.elapsed().as_secs_f64() * 1000.0);
     }
 
+    let mut sorted = samples_ms.clone();
+    sorted.sort_by(f64::total_cmp);
+    let quantile = |q: f64| {
+        let at = q * (sorted.len() - 1) as f64;
+        let lo = at.floor() as usize;
+        let hi = at.ceil() as usize;
+        sorted[lo] + (sorted[hi] - sorted[lo]) * (at - lo as f64)
+    };
     Timing {
         label: label.to_string(),
-        best_ms: best,
-        mean_ms: total / iters as f64,
+        best_ms: sorted[0],
+        mean_ms: samples_ms.iter().sum::<f64>() / samples_ms.len() as f64,
+        median_ms: quantile(0.5),
+        p25_ms: quantile(0.25),
+        p75_ms: quantile(0.75),
+        max_ms: sorted[sorted.len() - 1],
+        samples_ms,
         macs,
     }
 }
@@ -146,11 +193,14 @@ pub fn matmul_throughput(
     let y = g.matmul(a, b);
     g.set_outputs(vec![y]);
 
-    let (mut session, _) = meganeura::train::build(&g, SessionConfig {
-        mode: Mode::Inference,
-        gpu: Some(gpu),
-        ..Default::default()
-    });
+    let (mut session, _) = meganeura::train::build(
+        &g,
+        SessionConfig {
+            mode: Mode::Inference,
+            gpu: Some(gpu),
+            ..Default::default()
+        },
+    );
     fill_parameters(&mut session, &g);
     session.set_input("a", &vec![0.01f32; m * k]);
 
@@ -164,12 +214,9 @@ pub fn matmul_throughput(
 
 /// Sweep matmul shapes to find what the kernel is actually short of.
 ///
-/// The encoder runs at ~67 GFLOP/s on device and an isolated matmul at its
-/// own shapes reaches ~120, but the same register-tiled kernel only reaches
-/// ~12% of peak on a desktop GPU too. An inefficiency that follows the
-/// kernel across two unrelated architectures is not an ALU-rate problem,
-/// which is what would have made f16 arithmetic worth writing. So measure
-/// the three things that could be costing the rest, each isolated:
+/// This diagnostic separates three plausible sources of lost utilization;
+/// no operation-share or f16 conclusion is inferred from it without a
+/// matched end-to-end run:
 ///
 /// * **Tail waste.** `m` is 201 — 196 patches, CLS, 4 registers — against
 ///   `BM = 64`, so the last tile row is 9/64 useful and 21% of every
@@ -205,7 +252,7 @@ pub fn matmul_shapes(gpu: Arc<blade_graphics::Context>, iters: usize) -> Vec<Tim
         results.push(t);
     }
 
-    // Cash in the tail waste. Every token-major matmul has `m = tokens`, and
+    // Probe the tail-waste hypothesis. Every token-major matmul has `m = tokens`, and
     // 201 tokens occupy four 64-row tiles — 256 rows, of which 55 are
     // padding we already pay for. A 240² input gives a 15×15 grid, so 225
     // patches plus 5 prefix tokens is 230 rows: still four tiles, still the
@@ -213,15 +260,18 @@ pub fn matmul_shapes(gpu: Arc<blade_graphics::Context>, iters: usize) -> Vec<Tim
     //
     // Not entirely free — attention scores are O(tokens²) and they are ~8%
     // of the layer — so measure it rather than assert it.
-    // 224 twice, bracketing 240. The Adreno's first measurement in a session
-    // runs at less than half the rate of its fifth — clocks ramp — so a
-    // straight A-then-B comparison credits B for the warm-up. If both 224s
-    // agree, the ramp is done and the middle number means something.
+    // Bracket 240 with repeated 224 cells so time drift is visible rather than
+    // silently attributed to the middle shape.
     for size in [224, 240, 224] {
         let c = Config::vits16().at_resolution(size).with_layers(3);
         let mut t = encoder_forward(gpu.clone(), &c, iters);
         t.label = format!("dinov3 @{size} 3L");
-        log::info!("{t}   (grid {}x{}, {} tokens)", c.grid(), c.grid(), c.num_tokens());
+        log::info!(
+            "{t}   (grid {}x{}, {} tokens)",
+            c.grid(),
+            c.grid(),
+            c.num_tokens()
+        );
         results.push(t);
     }
     results
@@ -241,12 +291,15 @@ pub fn build_encoder_session(
     g.set_outputs(vec![out]);
 
     let build_start = Instant::now();
-    let (session, _) = meganeura::train::build(&g, SessionConfig {
-        mode: Mode::Inference,
-        gpu: Some(gpu),
-        cache,
-        ..Default::default()
-    });
+    let (session, _) = meganeura::train::build(
+        &g,
+        SessionConfig {
+            mode: Mode::Inference,
+            gpu: Some(gpu),
+            cache,
+            ..Default::default()
+        },
+    );
     // Worth reporting separately: on a mobile CPU, graph optimization plus
     // WGSL-to-SPIR-V for every kernel is slow enough to matter at startup,
     // and it is exactly what the plan cache is meant to remove.
@@ -259,11 +312,7 @@ pub fn build_encoder_session(
 }
 
 /// Time a full DINOv3 forward pass with synthetic weights.
-pub fn encoder_forward(
-    gpu: Arc<blade_graphics::Context>,
-    config: &Config,
-    iters: usize,
-) -> Timing {
+pub fn encoder_forward(gpu: Arc<blade_graphics::Context>, config: &Config, iters: usize) -> Timing {
     let (mut session, g) = build_encoder_session(gpu, config, None);
     fill_parameters(&mut session, &g);
     session.set_input(
@@ -279,6 +328,60 @@ pub fn encoder_forward(
     )
 }
 
+/// Time the deployed joined encoder-to-RGB graph, including decoder and all
+/// graph-internal layout transformations. Camera conversion, CPU patchifying,
+/// output readback, and rendering are outside this isolated measurement.
+pub fn roundtrip_forward(
+    gpu: Arc<blade_graphics::Context>,
+    config: &Config,
+    submission_chunks: usize,
+    iters: usize,
+) -> Timing {
+    let mut graph = Graph::new();
+    let encoder_output = crate::dinov3::build_encoder(&mut graph, config);
+    let reconstruction = crate::decoder::attach_to_encoder(&mut graph, config, encoder_output);
+    graph.set_outputs(vec![reconstruction]);
+    let (mut session, _) = meganeura::train::build(
+        &graph,
+        SessionConfig {
+            mode: Mode::Inference,
+            gpu: Some(gpu),
+            ..Default::default()
+        },
+    );
+    session.set_submission_chunks(submission_chunks);
+    fill_parameters(&mut session, &graph);
+    session.set_input(
+        "patches",
+        &vec![0.1f32; config.num_patches() * config.patch_dim()],
+    );
+    time_session(
+        &mut session,
+        &format!(
+            "roundtrip @{} {}L x{}",
+            config.image_size, config.num_hidden_layers, submission_chunks
+        ),
+        config.forward_macs() + crate::decoder::forward_macs(config),
+        iters,
+    )
+}
+
+/// Sweep the deployed reconstruction graph's submission chunk count in the
+/// order frozen by the paper protocol. Keeping this separate from `run_all`
+/// lets the physical-device artifact focus on the co-tenancy mechanism
+/// without spending its measurement budget on exploratory microbenchmarks.
+pub fn roundtrip_sweep(gpu: Arc<blade_graphics::Context>, iters: usize) -> Vec<Timing> {
+    let config = Config::vits16().at_resolution(224).with_layers(3);
+    [4, 16, 1, 12, 2, 8]
+        .into_iter()
+        .map(|chunks| {
+            let timing = roundtrip_forward(gpu.clone(), &config, chunks, iters);
+            log::info!("{timing}   (joined encoder + decoder, {chunks} submission chunks)");
+            timing
+        })
+        .collect()
+}
+
 /// The full benchmark: device identity, matmul throughput at the shapes
 /// the encoder uses, then the encoder itself across candidate input
 /// resolutions.
@@ -292,9 +395,9 @@ pub fn run_all(gpu: Arc<blade_graphics::Context>, iters: usize) -> Vec<Timing> {
 
     // The three matmul shapes that dominate a ViT-S forward pass.
     for (m, k, n) in [
-        (tokens, hidden, hidden),                  // Q/K/V/output projection
-        (tokens, hidden, base.intermediate_size),  // MLP up
-        (tokens, base.intermediate_size, hidden),  // MLP down
+        (tokens, hidden, hidden),                 // Q/K/V/output projection
+        (tokens, hidden, base.intermediate_size), // MLP up
+        (tokens, base.intermediate_size, hidden), // MLP down
     ] {
         let t = matmul_throughput(gpu.clone(), m, k, n, iters);
         log::info!("{t}");
@@ -334,6 +437,13 @@ pub fn run_all(gpu: Arc<blade_graphics::Context>, iters: usize) -> Vec<Timing> {
         log::info!("{t}   (grid {}x{})", c.grid(), c.grid());
         results.push(t);
     }
+
+    // The actual reconstruction workload is a joined three-layer encoder and
+    // decoder. Keep isolated chunk costs beside the live-XR sweep so queue
+    // fairness is not presented without its throughput price.
+    // The order is fixed before corrected device data and deliberately not
+    // monotonic, matching the live sweep's protection against time drift.
+    results.extend(roundtrip_sweep(gpu.clone(), iters));
 
     // f16 weight storage halves weight traffic. Whether that shows up
     // depends on whether the device is short of bandwidth or of ALU, which

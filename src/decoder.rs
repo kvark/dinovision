@@ -23,8 +23,8 @@
 //! [384, 14, 14] → 256@28 → 128@56 → 64@112 → 32@224 → 3@224
 //! ```
 //!
-//! Roughly 1.3M parameters and ~0.9 GMAC per image, so about a fifth of the
-//! encoder's cost — cheap enough to run alongside it on the headset.
+//! 2.01M parameters and about 1.14 GMAC per image. The early two stages use
+//! a second convolution to blend patch seams; the later stages do not.
 //!
 //! No skip connections and nothing fancy: the point is to measure what the
 //! features carry, and a decoder with its own access to the input would
@@ -59,6 +59,24 @@ pub fn parameter_count(config: &Config) -> usize {
     total
 }
 
+/// Multiply-accumulates in the decoder's convolution kernels at batch one.
+/// Bias, normalization, activations, and upsampling are intentionally not
+/// folded into this number; timing still includes every operation.
+pub fn forward_macs(config: &Config) -> u64 {
+    let mut total = 0u64;
+    let mut in_c = config.hidden_size;
+    let mut hw = config.grid();
+    for (i, &out_c) in STAGES.iter().enumerate() {
+        total += (out_c * in_c * 9 * hw * hw) as u64;
+        if i < BLEND_STAGES {
+            total += (out_c * out_c * 9 * hw * hw) as u64;
+        }
+        hw *= 2;
+        in_c = out_c;
+    }
+    total + (3 * in_c * 9 * hw * hw) as u64
+}
+
 /// One `conv3x3 → bias → group-norm → SiLU` block at a fixed resolution.
 fn block(
     g: &mut Graph,
@@ -71,7 +89,17 @@ fn block(
 ) -> NodeId {
     let kernel = g.parameter(&format!("{name}.weight"), &[out_c, in_c, 3, 3]);
     let x = g.conv2d(
-        x, kernel, batch as u32, in_c as u32, hw as u32, hw as u32, out_c as u32, 3, 3, 1, 1,
+        x,
+        kernel,
+        batch as u32,
+        in_c as u32,
+        hw as u32,
+        hw as u32,
+        out_c as u32,
+        3,
+        3,
+        1,
+        1,
     );
     let bias = g.parameter(&format!("{name}.bias"), &[out_c]);
     let x = g.add_per_channel(x, bias, out_c as u32, (hw * hw) as u32);
@@ -128,14 +156,23 @@ pub fn build_decoder(g: &mut Graph, config: &Config, features: NodeId, batch: us
         in_c = out_c;
     }
     assert_eq!(
-        hw,
-        config.image_size,
+        hw, config.image_size,
         "stage count does not reach the image resolution"
     );
 
     let kernel = g.parameter("dec.out.weight", &[3, in_c, 3, 3]);
     let x = g.conv2d(
-        x, kernel, batch as u32, in_c as u32, hw as u32, hw as u32, 3, 3, 3, 1, 1,
+        x,
+        kernel,
+        batch as u32,
+        in_c as u32,
+        hw as u32,
+        hw as u32,
+        3,
+        3,
+        3,
+        1,
+        1,
     );
     let bias = g.parameter("dec.out.bias", &[3]);
     let x = g.add_per_channel(x, bias, 3, (hw * hw) as u32);
@@ -249,9 +286,6 @@ pub fn patch_features_to_nchw(features: &[f32], config: &Config) -> Vec<f32> {
 }
 
 /// Peak signal-to-noise ratio in dB between two `[0, 1]` images.
-///
-/// The number to quote for reconstruction quality. Roughly: below 15 dB is
-/// unrecognizable, 20 dB is a recognizable blur, 30 dB is visually close.
 pub fn psnr(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len());
     let mse: f64 = a
@@ -293,6 +327,12 @@ mod tests {
             (1_000_000..4_000_000).contains(&n),
             "unexpected decoder size: {n}"
         );
+    }
+
+    #[test]
+    fn forward_macs_match_the_deployed_decoder() {
+        let c = Config::vits16().at_resolution(224).with_layers(3);
+        assert_eq!(forward_macs(&c), 1_141_604_352);
     }
 
     #[test]

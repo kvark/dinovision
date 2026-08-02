@@ -11,7 +11,7 @@ crate-type = ["cdylib"]
 
 [target.'cfg(target_os = "android")'.dependencies]
 dinovision = { path = ".." }
-blade-graphics = { version = "0.8.4", git = "https://github.com/kvark/blade", rev = "ba0fb5a6f2b5462c3e5796f8ce06b3b3d580adac" }
+blade-graphics = { version = "0.8.4", git = "https://github.com/kvark/blade", rev = "60c2eeb8d6180ff2db5167e304d55b78a18dfee2" }
 openxr = "0.19"
 android-activity = { version = "0.6", features = ["native-activity"] }
 android_logger = "0.14"

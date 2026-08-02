@@ -76,25 +76,12 @@ impl Config {
 
     /// Keep only the first `n` transformer layers.
     ///
-    /// ViT-S/16 is already the smallest DINOv3 — the family only goes up
-    /// from here — so truncation is the way to get a cheaper encoder. Layers
-    /// are uniform in cost and dominate the frame, so this is very close to
-    /// a linear speedup: 6 of 12 layers runs about twice as fast.
-    ///
-    /// For RGB reconstruction it is not a trade at all. Measured: the same
-    /// decoder trained against 3 layers reaches 20.94 dB where 12 layers
-    /// gives 19.82 dB — better *and* 3.69× faster. The later layers are
-    /// where DINO's semantic invariance is built, which is exactly where
-    /// colour and texture get discarded, so for putting pixels back the deep
-    /// layers were destroying information the decoder needed.
-    ///
-    /// It does cut the other way for PCA colouring, which wants the
-    /// semantics the deep layers add. Depth is a per-display-mode choice.
-    ///
-    /// The decoder must be retrained for whichever depth is chosen; features
-    /// from layer 6 are not features from layer 12.
+    /// The deployment case study uses three layers to bound mobile work. Its
+    /// decoder is trained specifically against that representation; decoder
+    /// weights are not interchangeable across depths. `n = 0` is retained as
+    /// an embedding-plus-final-norm diagnostic for reference validation.
     pub fn with_layers(mut self, n: usize) -> Self {
-        assert!(n > 0 && n <= 12, "DINOv3 ViT-S/16 has 12 layers, not {n}");
+        assert!(n <= 12, "DINOv3 ViT-S/16 has 12 layers, not {n}");
         self.num_hidden_layers = n;
         self
     }
@@ -153,7 +140,8 @@ impl Config {
             + 2 * t * t * d
             // MLP up and down
             + 2 * t * d * ff;
-        self.num_hidden_layers as u64 * per_layer + t * self.patch_dim() as u64 * d
+        let patch_projection = self.num_patches() as u64 * self.patch_dim() as u64 * d;
+        self.num_hidden_layers as u64 * per_layer + patch_projection
     }
 }
 
@@ -260,6 +248,26 @@ fn apply_rope(
     g.add(straight, crossed)
 }
 
+/// Apply a learned gain to the trailing hidden dimension of a
+/// `[tokens, hidden]` matrix.
+///
+/// Meganeura's `mul_per_channel` follows NCHW layout and indexes its gate as
+/// `linear_index / spatial`; using it directly with `spatial = 1` would read
+/// beyond the hidden-sized gate after the first token. Transposing to
+/// `[hidden, tokens]` makes each hidden coordinate an NCHW channel, with all
+/// tokens as its spatial extent, and therefore gives the LayerScale broadcast
+/// used by the reference implementation.
+fn layer_scale(g: &mut Graph, x: NodeId, gain: NodeId, tokens: usize, hidden: usize) -> NodeId {
+    let hidden_by_tokens = g.transpose(x);
+    // `mul_per_channel` is an NCHW-flat operator. Keeping the two-dimensional
+    // transpose shape would make its compiler interpret only the first axis
+    // as the element count.
+    let flat = g.reshape(hidden_by_tokens, &[hidden * tokens]);
+    let scaled = g.mul_per_channel(flat, gain, hidden as u32, tokens as u32);
+    let scaled = g.reshape(scaled, &[hidden, tokens]);
+    g.transpose(scaled)
+}
+
 /// Build the encoder and return the final `[num_tokens, hidden_size]`
 /// feature node.
 ///
@@ -302,10 +310,10 @@ pub fn build_encoder(g: &mut Graph, config: &Config) -> NodeId {
     // memory-bound) patch extraction outside the graph, where a render
     // pass can do it straight from the camera texture later.
     let patches = g.input("patches", &[config.num_patches(), config.patch_dim()]);
-    let patch_w = g.parameter("embeddings.patch_embeddings.weight", &[
-        config.patch_dim(),
-        hidden,
-    ]);
+    let patch_w = g.parameter(
+        "embeddings.patch_embeddings.weight",
+        &[config.patch_dim(), hidden],
+    );
     let patch_b = g.parameter("embeddings.patch_embeddings.bias", &[hidden]);
     let patch_embeds = g.matmul(patches, patch_w);
     let patch_embeds = g.bias_add(patch_embeds, patch_b);
@@ -340,10 +348,22 @@ pub fn build_encoder(g: &mut Graph, config: &Config) -> NodeId {
         let n1_b = g.parameter(&format!("{p}.norm1.bias"), &[hidden]);
         let h = g.layer_norm(x, n1_w, n1_b, eps);
 
-        let wq = weight(g, &format!("{p}.attention.q_proj.weight"), &[hidden, hidden]);
+        let wq = weight(
+            g,
+            &format!("{p}.attention.q_proj.weight"),
+            &[hidden, hidden],
+        );
         let bq = g.parameter(&format!("{p}.attention.q_proj.bias"), &[hidden]);
-        let wk = weight(g, &format!("{p}.attention.k_proj.weight"), &[hidden, hidden]);
-        let wv = weight(g, &format!("{p}.attention.v_proj.weight"), &[hidden, hidden]);
+        let wk = weight(
+            g,
+            &format!("{p}.attention.k_proj.weight"),
+            &[hidden, hidden],
+        );
+        let wv = weight(
+            g,
+            &format!("{p}.attention.v_proj.weight"),
+            &[hidden, hidden],
+        );
         let bv = g.parameter(&format!("{p}.attention.v_proj.bias"), &[hidden]);
 
         let q = g.matmul(h, wq);
@@ -360,16 +380,18 @@ pub fn build_encoder(g: &mut Graph, config: &Config) -> NodeId {
         // scales by head_dim^-0.5 internally, matching the reference.
         let attn = g.full_attention(q, k, v, heads, heads, head_dim);
 
-        let wo = weight(g, &format!("{p}.attention.o_proj.weight"), &[hidden, hidden]);
+        let wo = weight(
+            g,
+            &format!("{p}.attention.o_proj.weight"),
+            &[hidden, hidden],
+        );
         let bo = g.parameter(&format!("{p}.attention.o_proj.bias"), &[hidden]);
         let attn = g.matmul(attn, wo);
         let attn = g.bias_add(attn, bo);
 
-        // LayerScale: per-channel gain on the residual branch. With
-        // spatial = 1 the gate indexes the trailing (hidden) dimension of
-        // a row-major [tokens, hidden] tensor.
+        // LayerScale: learned gain over the trailing hidden dimension.
         let ls1 = g.parameter(&format!("{p}.layer_scale1.lambda1"), &[hidden]);
-        let attn = g.mul_per_channel(attn, ls1, hidden as u32, 1);
+        let attn = layer_scale(g, attn, ls1, tokens, hidden);
         x = g.add(x, attn);
 
         // --- MLP block ---
@@ -377,15 +399,20 @@ pub fn build_encoder(g: &mut Graph, config: &Config) -> NodeId {
         let n2_b = g.parameter(&format!("{p}.norm2.bias"), &[hidden]);
         let h = g.layer_norm(x, n2_w, n2_b, eps);
 
-        let up_w = weight(g, &format!("{p}.mlp.up_proj.weight"), &[
-            hidden,
-            config.intermediate_size,
-        ]);
-        let up_b = g.parameter(&format!("{p}.mlp.up_proj.bias"), &[config.intermediate_size]);
-        let down_w = weight(g, &format!("{p}.mlp.down_proj.weight"), &[
-            config.intermediate_size,
-            hidden,
-        ]);
+        let up_w = weight(
+            g,
+            &format!("{p}.mlp.up_proj.weight"),
+            &[hidden, config.intermediate_size],
+        );
+        let up_b = g.parameter(
+            &format!("{p}.mlp.up_proj.bias"),
+            &[config.intermediate_size],
+        );
+        let down_w = weight(
+            g,
+            &format!("{p}.mlp.down_proj.weight"),
+            &[config.intermediate_size, hidden],
+        );
         let down_b = g.parameter(&format!("{p}.mlp.down_proj.bias"), &[hidden]);
 
         let m = g.matmul(h, up_w);
@@ -395,7 +422,7 @@ pub fn build_encoder(g: &mut Graph, config: &Config) -> NodeId {
         let m = g.bias_add(m, down_b);
 
         let ls2 = g.parameter(&format!("{p}.layer_scale2.lambda1"), &[hidden]);
-        let m = g.mul_per_channel(m, ls2, hidden as u32, 1);
+        let m = layer_scale(g, m, ls2, tokens, hidden);
         x = g.add(x, m);
     }
 
@@ -420,13 +447,12 @@ mod tests {
     }
 
     #[test]
-    fn forward_macs_in_expected_ballpark() {
-        // ViT-S/16 at 224² is quoted at roughly 4.6 GMAC.
-        let macs = Config::vits16().forward_macs();
-        assert!(
-            (4.0e9..5.5e9).contains(&(macs as f64)),
-            "unexpected MAC count {macs}"
+    fn forward_macs_match_the_declared_matmuls() {
+        assert_eq!(
+            Config::vits16().with_layers(3).forward_macs(),
+            1_217_878_272
         );
+        assert_eq!(Config::vits16().forward_macs(), 4_698_104_832);
     }
 
     #[test]
