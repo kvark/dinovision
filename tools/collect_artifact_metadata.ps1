@@ -36,7 +36,10 @@ if (Test-Path -LiteralPath $out) {
 
 function Git-State([string]$repo) {
     $revision = (& $git -C $repo rev-parse HEAD).Trim()
-    $branch = (& $git -C $repo branch --show-current).Trim()
+    # `branch --show-current` intentionally writes nothing for a detached
+    # checkout. Collect its output as an array so an immutable revision is
+    # represented by an empty string instead of calling `Trim()` on `$null`.
+    $branch = (@(& $git -C $repo branch --show-current) -join "`n").Trim()
     $status = @(& $git -C $repo status --porcelain=v1)
     [ordered]@{
         path = $repo
