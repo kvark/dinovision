@@ -91,9 +91,15 @@ def distribution(values: list[float], *, include_mean: bool = False) -> dict[str
     return result
 
 
-def check_distribution(actual: dict[str, object], expected: dict[str, float], context: str) -> None:
+def check_distribution(
+    actual: dict[str, object],
+    expected: dict[str, float],
+    context: str,
+    *,
+    abs_tol: float = 1e-8,
+) -> None:
     for field, value in expected.items():
-        if not math.isclose(float(actual[field]), value, rel_tol=0.0, abs_tol=1e-8):
+        if not math.isclose(float(actual[field]), value, rel_tol=0.0, abs_tol=abs_tol):
             raise SystemExit(f"{context} {field} is inconsistent with raw records")
 
 
@@ -558,7 +564,15 @@ def check_isolated_benchmark(root: Path, build: dict[str, object]) -> None:
             "max": record["max_ms"],
             "mean": record["mean_ms"],
         }
-        check_distribution(reported, computed, f"isolated benchmark {record.get('label')}")
+        # Rust records milliseconds to six decimal places. Permit the implied
+        # one-nanosecond rounding envelope while recomputing every field from
+        # the retained samples.
+        check_distribution(
+            reported,
+            computed,
+            f"isolated benchmark {record.get('label')}",
+            abs_tol=1e-6,
+        )
         grouped[str(record["label"])].append(record)
     expected_labels = {
         f"roundtrip @224 3L x{chunks}" for chunks in (1, 2, 4, 8, 12, 16)
