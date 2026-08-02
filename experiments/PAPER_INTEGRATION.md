@@ -1,12 +1,17 @@
 # Integrating DinoVision into the Meganeura paper
 
-This guide targets Meganeura `main` at `7561a64` plus the Android and
-submission-chunk changes frozen at `d44803d` in
-[Meganeura PR #136](https://github.com/kvark/meganeura/pull/136). DinoVision's
-Cargo lock resolves that public revision. This guide intentionally does not
-repeat results: the merge-ready prose and tables live in `paper-section.tex`,
-while interpretation remains in `REPORT.md` and machine-readable evidence in
-the public Hugging Face artifact.
+This guide targets Meganeura `main` at `bf631cc`, which includes the Android
+and submission-chunk changes merged by
+[Meganeura PR #136](https://github.com/kvark/meganeura/pull/136). Recorded
+DinoVision binaries and its Cargo lock remain frozen at the pre-merge
+implementation commit `d44803d` for exact evidence provenance. Between that
+revision and `bf631cc`, the only `Cargo.toml`/`src` change is API documentation
+in `src/runtime.rs`; the scheduling implementation is unchanged. Cite the
+merged commit for the paper implementation and retain `d44803d` with the Hub
+artifact for experimental provenance. This guide intentionally does not repeat
+results: the merge-ready prose and tables live in `paper-section.tex`, while
+interpretation remains in `REPORT.md` and machine-readable evidence in the
+public Hugging Face artifact.
 
 ## Recommended placement
 

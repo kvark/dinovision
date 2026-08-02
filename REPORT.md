@@ -20,14 +20,14 @@ This is evidence of stack breadth and deployment closure. It is not a matched
 PyTorch benchmark, an on-device-training result, a zero-copy camera pipeline,
 or a capture-to-photon measurement.
 
-No additional training or headset run is needed for that claim. Before an
-archival paper freeze, publish the clean DinoVision revision and verified Hub
-artifact, and either merge [Meganeura PR #136](https://github.com/kvark/meganeura/pull/136)
-or cite its frozen revision. The
-Blade device-creation diagnostics described below must be fixed before making
-a validation-clean claim. Multiple devices, scenes, or users would be new
-work only if the paper broadens the result into a general mobile-performance,
-universal chunk-count, or perceptual-comfort claim.
+No additional training or headset run is needed for that claim. The clean
+DinoVision revision and verified Hub artifact are public, and
+[Meganeura PR #136](https://github.com/kvark/meganeura/pull/136) is merged at
+`bf631cc`. Preserve the frozen evidence revisions when citing the experiment.
+The Blade device-creation diagnostics described below must be fixed before
+making a validation-clean claim. Multiple devices, scenes, or users would be
+new work only if the paper broadens the result into a general
+mobile-performance, universal chunk-count, or perceptual-comfort claim.
 
 ## System boundary
 
